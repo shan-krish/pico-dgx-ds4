@@ -659,6 +659,8 @@ struct Gen {
     session_id: u64,
     prompt_text: String,
     prompt_ids: Vec<u32>,
+    /// the ids the engine got: prompt_ids with each native image placeholder expanded into its span
+    prompt_len: usize,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -758,7 +760,7 @@ impl Gen {
                     self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
-                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning,
+                    let usage = Usage { prompt: self.prompt_len, cached: d.cached_tokens, completion: self.kept, reasoning,
                                         ttft_s: ttft, total_s: total };
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
@@ -818,9 +820,6 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
-    if !p.images.is_empty() {
-        return start_images(app, p, pass, info).await;
-    }
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
@@ -848,16 +847,36 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     for s in released {
         app.engine.release(s);
     }
+    // native vision: decode and letterbox off the runtime, then each placeholder id becomes the image's span
+    let (ids, images) = if p.images.is_empty() {
+        (plan.ids.clone(), Vec::new())
+    } else {
+        let recs = p.images.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            recs.iter()
+                .map(|r| crate::image::load_bytes(r).and_then(|b| crate::image::prepare(&b)))
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?;
+        match prepared.and_then(|v| crate::image::expand(&plan.ids, v)) {
+            Ok(x) => x,
+            Err(e) => {
+                app.sessions.lock().unwrap().abandon(plan.session_id);
+                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), e));
+            }
+        }
+    };
     let ctx = info.max_context as usize;
-    if plan.ids.len() >= ctx {
+    if ids.len() >= ctx {
         app.sessions.lock().unwrap().abandon(plan.session_id);
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
-            format!("the prompt is {} tokens; the context window is {ctx}", plan.ids.len()),
+            format!("the prompt is {} tokens; the context window is {ctx}", ids.len()),
         ));
     }
-    let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
+    let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
@@ -873,12 +892,14 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
+            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
+            | if images.is_empty() { 0 } else { crate::protocol::FLAG_NATIVE_IMAGES },
         n_top_logprobs: 0,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: plan.ids.clone(),
-        images: None,
+        prompt: ids.clone(),
+        images,
+        sidecar_images: None,
         prediction,
     };
     let (req_id, rx) = match app.engine.submit(submit) {
@@ -897,6 +918,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
+        prompt_len: ids.len(),
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -962,7 +984,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prefix_hint: 0,
         stop_ids: stop_ids.clone(),
         prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
+        images: Vec::new(),
+        sidecar_images: Some(crate::vision::payload(&starts, enc)),
         prediction: Vec::new(),
     };
     let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e))?;
@@ -976,6 +999,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
+        prompt_len: ids.len(),
         prompt_ids: ids,
         rx,
         stop_ids,
