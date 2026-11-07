@@ -141,6 +141,8 @@ struct Request {
   // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
   std::vector<uint16_t> img;
+  std::vector<ImageCmd> images;  // native vision (fe::kFlagNativeImages): grids and spans, in prompt order
+  std::vector<uint8_t> pixels;   // and their pixels, one after the other
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
 };
 
@@ -269,7 +271,10 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
-      if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
+      const bool side_imgs = (r.h.flags & fe::kFlagImages) != 0;
+      const bool native_imgs = (r.h.flags & fe::kFlagNativeImages) != 0;
+      if (side_imgs && native_imgs) return false;
+      if (!(side_imgs || native_imgs) ? p.size() != base : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
       const char* a = p.data() + sizeof r.h;
@@ -296,6 +301,33 @@ class Io {
         if (p.size() != off + rows * fe::kImageDim * 2) return false;
         r.img.resize(rows * fe::kImageDim);
         std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+      }
+      if (native_imgs) {  // native vision: n, then each image's header and pixels
+        size_t at = base;
+        uint32_t ni = 0;
+        if (p.size() < at + 4) return false;
+        std::memcpy(&ni, p.data() + at, 4);
+        at += 4;
+        if (ni > 256) return false;
+        for (uint32_t k = 0; k < ni; ++k) {
+          fe::ImageHeader ih;
+          if (p.size() < at + sizeof ih) return false;
+          std::memcpy(&ih, p.data() + at, sizeof ih);
+          at += sizeof ih;
+          ImageCmd x;
+          x.pos = (int32_t)std::min<uint32_t>(ih.pos, INT32_MAX);
+          x.n_vit_h = (int32_t)std::min<uint32_t>(ih.n_vit_h, 1u << 16);
+          x.n_vit_w = (int32_t)std::min<uint32_t>(ih.n_vit_w, 1u << 16);
+          x.n_llm_h = (int32_t)std::min<uint32_t>(ih.n_llm_h, 1u << 16);
+          x.n_llm_w = (int32_t)std::min<uint32_t>(ih.n_llm_w, 1u << 16);
+          if (!x.grid().valid()) return false;
+          const size_t nb = x.grid().pixel_bytes();
+          if (p.size() < at + nb) return false;
+          r.pixels.insert(r.pixels.end(), p.data() + at, p.data() + at + nb);
+          at += nb;
+          r.images.push_back(x);
+        }
+        if (at != p.size()) return false;
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -1068,7 +1100,7 @@ class Server {
       for (size_t i = 0; i < scan_lim; ++i) {
         const Request& rq = ready_[i];
         const int n = (int)rq.prompt.size();
-        if (n < 1 || n > kBatchWarmMaxCtx || !rq.spans.empty() || Io::cancelled(rq)) continue;
+        if (n < 1 || n > kBatchWarmMaxCtx || !rq.spans.empty() || !rq.images.empty() || Io::cancelled(rq)) continue;
         unspill(rq.h);
         if (Session* ex = find(rq.h.session_id)) {
           if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, need_clamped(rq)))
@@ -1469,6 +1501,57 @@ class Server {
     return true;
   }
 
+  // The prompt's image positions (negative ids) against the request's images: every image's span inside the
+  // prompt and in order, each span one id throughout, and no image position outside a span.
+  std::string check_images(const Request& r) const {
+    const std::vector<int32_t>& t = r.prompt;
+    if (!r.images.empty() && !o_.vision) return "images, and this engine has no vision tower (--vision)";
+    int next = 0, rows = 0;
+    for (const ImageCmd& x : r.images) {
+      const int s = x.pos, e = x.pos + x.grid().span();
+      if (s < next || e > (int)t.size()) return "an image span outside the prompt, or out of order";
+      for (int q = next; q < s; ++q)
+        if (model::image_id(t[q])) return "an image position outside every image's span";
+      for (int q = s; q < e; ++q)
+        if (t[q] != t[s] || !model::image_id(t[q])) return "an image span whose ids are not one image id";
+      rows += x.grid().rows();
+      next = e;
+    }
+    for (int q = next; q < (int)t.size(); ++q)
+      if (model::image_id(t[q])) return "an image position outside every image's span";
+    if (rows > model::kMaxImageRows) return "more than " + std::to_string(model::kMaxImageRows) + " image rows in one request";
+    return "";
+  }
+
+  // The tower over the images whose spans reach [q, n) (the rest is in the state already), every rank alike.
+  void images(const Request& r, int q) {
+    std::vector<ImageCmd> h;
+    std::vector<uint8_t> px;
+    size_t off = 0;
+    for (const ImageCmd& x : r.images) {
+      const size_t nb = x.grid().pixel_bytes();
+      if (x.pos + x.grid().span() > q) {
+        h.push_back(x);
+        px.insert(px.end(), r.pixels.begin() + off, r.pixels.begin() + off + nb);
+      }
+      off += nb;
+    }
+    if (h.empty()) return;
+    Cmd c{};
+    c.op = kCmdNativeImages;
+    c.n = (int)h.size();
+    issue(c);
+    bcast_images(ring_, c, h, px, 0);
+    wd_.started = now_s();
+    run_images(m_, h, px);
+    wd_.started = 0;
+  }
+  static bool has_image(const std::vector<int32_t>& t, int a, int n) {
+    for (int i = a; i < a + n; ++i)
+      if (model::image_id(t[i])) return true;
+    return false;
+  }
+
   // A request checked, then its flight's first run.
   void start(Request&& rq) {
     Flight f;
@@ -1484,8 +1567,9 @@ class Server {
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
     else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
     for (const int32_t t : f.rq.prompt)
-      if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
-    for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // vision: spans in order, all image ids
+      if (err.empty() && t >= model::kVocab) err = "token id out of range";
+    if (err.empty()) err = check_images(f.rq);
+    for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // sidecar vision: spans in order, all image ids
       const fe::ImageSpan& s = f.rq.spans[i];
       if (s.rows < 3 || s.start < end || (size_t)s.start + s.rows >= (size_t)n) err = "bad image span";
       for (uint32_t k = 0; err.empty() && k < s.rows; ++k)
@@ -1710,6 +1794,7 @@ class Server {
       if (need_imgs) images(f.rq);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
+    images(f.rq, q);  // native vision: the tower's rows for the spans the prefill reaches
     bool clear_imgs = false;
     for (const fe::ImageSpan& sp : f.rq.spans)
       if ((int)(sp.start + sp.rows) > q) { clear_imgs = true; break; }
@@ -1735,7 +1820,7 @@ class Server {
         if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
       wd_.started = now_s();
-      bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
+      bool img = has_image(prompt, pos, R);  // native vision: image rows take the chunk path
       for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
       // WARM: a prompt's remainder keeps the prefill path. INTEG: except a prompt of at most --small-rows positions, which a
       // cold run computes as one decode step (so with the level on, a cold short prompt still gives today's reply)

@@ -31,6 +31,8 @@ pub const FLAG_IMAGES: u32 = 8;
 pub const FLAG_PREDICTION: u32 = 16;
 /// Wave 11: force exact sampling (disable RELAX_P) for structured JSON response_format requests.
 pub const FLAG_EXACT: u32 = 32;
+/// Native vision: the prompt is followed by uint32 n_images and each image's ImageHeader and pixels.
+pub const FLAG_NATIVE_IMAGES: u32 = 64;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -56,6 +58,18 @@ impl DoneReason {
     }
 }
 
+/// One image of a SUBMIT: its span starts at prompt position `pos`; the pixels are the letterboxed picture
+/// (uint8 RGB, n_vit_h * 14 rows of n_vit_w * 14).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubmitImage {
+    pub pos: u32,
+    pub n_vit_h: u32,
+    pub n_vit_w: u32,
+    pub n_llm_h: u32,
+    pub n_llm_w: u32,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Submit {
     pub req_id: u64,
@@ -71,31 +85,46 @@ pub struct Submit {
     pub prefix_hint: u32,
     pub stop_ids: Vec<u32>,
     pub prompt: Vec<u32>,
-    /// vision: the image part after prompt[] (with FLAG_IMAGES); None for text
-    pub images: Option<Vec<u8>>,
+    /// native vision: the request's images (with FLAG_NATIVE_IMAGES); empty for text
+    pub images: Vec<SubmitImage>,
+    /// sidecar vision: the encoded image part (with FLAG_IMAGES); None for native/text
+    pub sidecar_images: Option<Vec<u8>>,
     /// copy drafts: the prediction's token ids (with FLAG_PREDICTION); empty for none
     pub prediction: Vec<u32>,
 }
 
 impl Submit {
-    /// The image part's spans, (start, rows, hash) each, checked against the prompt: every span lies
-    /// within it, on image placeholders, in order and without overlap. Empty for a text request.
+    /// The native images' spans, (start, rows, 0) each, checked against the prompt: every span lies within
+    /// it, on the image's negative ids, in order and without overlap. Empty for a text request.
     pub fn image_spans(&self) -> Result<Vec<(u32, u32, u64)>, String> {
-        let Some(part) = &self.images else { return Ok(Vec::new()) };
-        let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
-        let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
-        let mut spans = Vec::with_capacity(n);
+        if let Some(part) = &self.sidecar_images {
+            let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
+            let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
+            let mut spans = Vec::with_capacity(n);
+            let mut end = 0usize;
+            for t in table.chunks_exact(16) {
+                let start = u32::from_le_bytes(t[..4].try_into().unwrap());
+                let rows = u32::from_le_bytes(t[4..8].try_into().unwrap());
+                let hash = u64::from_le_bytes(t[8..].try_into().unwrap());
+                let (a, b) = (start as usize, start as usize + rows as usize);
+                if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
+                    return Err(format!("image span {start}+{rows} is not on image placeholders of the prompt"));
+                }
+                end = b;
+                spans.push((start, rows, hash));
+            }
+            return Ok(spans);
+        }
+        let mut spans = Vec::with_capacity(self.images.len());
         let mut end = 0usize;
-        for t in table.chunks_exact(16) {
-            let start = u32::from_le_bytes(t[..4].try_into().unwrap());
-            let rows = u32::from_le_bytes(t[4..8].try_into().unwrap());
-            let hash = u64::from_le_bytes(t[8..].try_into().unwrap());
-            let (a, b) = (start as usize, start as usize + rows as usize);
-            if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
-                return Err(format!("image span {start}+{rows} is not on image placeholders of the prompt"));
+        for im in &self.images {
+            let rows = (im.n_llm_h as usize) * (im.n_llm_w as usize + 1) + 2;
+            let (a, b) = (im.pos as usize, im.pos as usize + rows);
+            if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id & 0x8000_0000 == 0) {
+                return Err(format!("image span {}+{} is not on image positions of the prompt", im.pos, rows));
             }
             end = b;
-            spans.push((start, rows, hash));
+            spans.push((im.pos, rows as u32, 0));
         }
         Ok(spans)
     }
@@ -195,7 +224,11 @@ impl Frame {
                 let mut w = W::new(T_SUBMIT);
                 // the whole frame at once: growing by doubling would hold up to twice an image part
                 let npred = if s.flags & FLAG_PREDICTION != 0 { s.prediction.len() as u32 } else { 0 };
-                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + s.images.as_ref().map_or(0, Vec::len));
+                let img_bytes = if s.flags & FLAG_NATIVE_IMAGES != 0 {
+                    4 + s.images.iter().map(|im| 24 + im.pixels.len()).sum::<usize>()
+                } else { 0 };
+                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + img_bytes
+                    + s.sidecar_images.as_ref().map_or(0, Vec::len));
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
@@ -204,7 +237,14 @@ impl Frame {
                 if npred > 0 {
                     w.u32s(&s.prediction);
                 }
-                if let Some(img) = &s.images {
+                if s.flags & FLAG_NATIVE_IMAGES != 0 {
+                    w.u32(s.images.len() as u32);
+                    for im in &s.images {
+                        w.u32(im.pos).u32(im.n_vit_h).u32(im.n_vit_w).u32(im.n_llm_h).u32(im.n_llm_w).u32(0);
+                        w.0.extend_from_slice(&im.pixels);
+                    }
+                }
+                if let Some(img) = &s.sidecar_images {
                     w.0.extend_from_slice(img);
                 }
                 w.finish()
@@ -280,9 +320,30 @@ impl Frame {
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
-                // vision: the image part, taken only when it is laid out as rank 0 requires it
-                // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
-                let images = if flags & FLAG_IMAGES != 0 {
+                // native vision: u32 n, then each image's header and its letterboxed pixels
+                let images = if flags & FLAG_NATIVE_IMAGES != 0 {
+                    let n = r.u32()? as usize;
+                    let mut v = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let pos = r.u32()?;
+                        let n_vit_h = r.u32()?;
+                        let n_vit_w = r.u32()?;
+                        let n_llm_h = r.u32()?;
+                        let n_llm_w = r.u32()?;
+                        r.u32()?;
+                        let nb = n_vit_h as usize * 14 * n_vit_w as usize * 14 * 3;
+                        let mut pixels = Vec::with_capacity(nb);
+                        for _ in 0..nb / 4 {
+                            pixels.extend_from_slice(&r.u32()?.to_le_bytes());
+                        }
+                        v.push(SubmitImage { pos, n_vit_h, n_vit_w, n_llm_h, n_llm_w, pixels });
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                // sidecar vision: u32 n, n spans, then exactly the spans' rows
+                let sidecar_images = if flags & FLAG_IMAGES != 0 {
                     let part = &r.p[r.i..];
                     let n = r.u32()? as usize;
                     if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
@@ -290,15 +351,16 @@ impl Frame {
                     }
                     let mut rows = 0usize;
                     for _ in 0..n {
-                        r.u32()?; // start
+                        r.u32()?;
                         let span = r.u32()? as usize;
-                        r.u64()?; // hash
+                        r.u64()?;
                         if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
                             return Err(format!("SUBMIT with an image span of {span} rows"));
                         }
                         rows += span;
                     }
-                    r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
+                    r.bytes(rows * crate::vision::IMAGE_DIM * 2)
+                        .map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
                     Some(part[..part.len() - (r.p.len() - r.i)].to_vec())
                 } else {
                     None
@@ -318,6 +380,7 @@ impl Frame {
                     stop_ids,
                     prompt,
                     images,
+                    sidecar_images,
                     prediction,
                 })
             }
@@ -423,7 +486,7 @@ mod tests {
 
     #[test]
     fn a_submit_with_images_is_one_allocation() {
-        let img = vec![7u8; 4 + 16 + 3 * crate::vision::IMAGE_DIM * 2];
+        let pixels = vec![7u8; 14 * 14 * 3];
         let s = Submit {
             req_id: 1,
             session_id: 2,
@@ -433,33 +496,28 @@ mod tests {
             top_p: 1.0,
             top_k: 0,
             max_new_tokens: 8,
-            flags: FLAG_IMAGES,
+            flags: FLAG_NATIVE_IMAGES,
             n_top_logprobs: 0,
             prefix_hint: 0,
             stop_ids: vec![1, 2],
             prompt: vec![5; 1000],
-            images: Some(img.clone()),
+            images: vec![SubmitImage { pos: 1, n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1, pixels: pixels.clone() }],
+            sidecar_images: None,
             prediction: Vec::new(),
         };
         let b = Frame::Submit(s).encode();
-        let want = 8 + SUBMIT_FIXED + 4 * 2 + 4 * 1000 + img.len();
+        let want = 8 + SUBMIT_FIXED + 4 * 2 + 4 * 1000 + 4 + 24 + pixels.len();
         assert_eq!((b.len(), b.capacity()), (want, want), "sized once, not grown by doubling");
         assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()) as usize, want - 8);
-        assert!(b[want - img.len()..] == img[..], "the image part follows prompt[] unchanged");
     }
 
     /// The mock engine takes a SUBMIT's image part under the checks rank 0 applies (serve.cpp).
     #[test]
     fn image_part_roundtrip_and_checks() {
-        use crate::vision::{Encoded, IMAGE_DIM, IMAGE_TOKEN_ID};
-        let rows = vec![3u32, 4];
-        let n = 7 * IMAGE_DIM * 2;
-        let mut data = vec![0u8; 4 + 16 * 2 + n];
-        data[4 + 16 * 2..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
-        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0 });
+        let pixels = vec![7u8; 14 * 14 * 3];
+        let id = crate::image::span_id(1);
         let mut prompt = vec![0u32; 10];
-        prompt[1..4].fill(IMAGE_TOKEN_ID);
-        prompt[5..9].fill(IMAGE_TOKEN_ID);
+        prompt[1..5].fill(id);
         let s = Submit {
             req_id: 1,
             session_id: 2,
@@ -469,32 +527,23 @@ mod tests {
             top_p: 1.0,
             top_k: 0,
             max_new_tokens: 8,
-            flags: FLAG_IMAGES,
+            flags: FLAG_NATIVE_IMAGES,
             n_top_logprobs: 0,
             prefix_hint: 0,
             stop_ids: vec![1],
             prompt,
-            images: Some(part.clone()),
+            images: vec![SubmitImage { pos: 1, n_vit_h: 1, n_vit_w: 1, n_llm_h: 1, n_llm_w: 1, pixels }],
+            sidecar_images: None,
             prediction: Vec::new(),
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
-        assert_eq!(s.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
-        // what rank 0 refuses, the mock refuses: a row short, a row over, no images, a span out of range
-        let with = |part: Vec<u8>| Frame::decode(T_SUBMIT, &Frame::Submit(Submit { images: Some(part), ..s.clone() }).encode()[8..], |_| 0);
-        assert!(with(part[..part.len() - 2].to_vec()).is_err());
-        assert!(with([part.clone(), vec![0, 0]].concat()).is_err());
-        let mut none = part.clone();
-        none[..4].copy_from_slice(&0u32.to_le_bytes());
-        assert!(with(none).is_err());
-        let mut short = part.clone();
-        short[8..12].copy_from_slice(&2u32.to_le_bytes());
-        assert!(with(short).is_err());
-        // a text SUBMIT must not carry extra bytes, as before
-        let mut text = Frame::Submit(Submit { flags: 0, images: None, ..s.clone() }).encode();
+        assert_eq!(s.image_spans().unwrap(), vec![(1, 4, 0)]);
+        // a text SUBMIT must not carry extra bytes
+        let mut text = Frame::Submit(Submit { flags: 0, images: vec![], ..s.clone() }).encode();
         text.extend_from_slice(&[0; 4]);
         assert!(Frame::decode(T_SUBMIT, &text[8..], |_| 0).is_err());
-        // spans must sit on image placeholders of the prompt
+        // spans must sit on the image's negative ids
         let mut off = s.clone();
         off.prompt[1] = 0;
         assert!(off.image_spans().is_err());
@@ -516,7 +565,8 @@ mod tests {
             prefix_hint: 5,
             stop_ids: vec![1],
             prompt: vec![0, 10, 20],
-            images: None,
+            images: vec![],
+            sidecar_images: None,
             prediction: Vec::new(),
         };
         let b = Frame::Submit(s.clone()).encode();

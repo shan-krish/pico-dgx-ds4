@@ -470,13 +470,13 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   for (int r = 0; r < kRanks; ++r)
     ops::engram_partial(p.x, p.e_kv + (size_t)r * p.Q * kEngramN, w.e_w, r, n, p.e_part + (size_t)r * n * kEngramPartBytes,
                         st);
-  if (!img_span.empty())  // vision: image rows pass through (gate * 0), as model.py's token_mask
+  if (!img_span.empty())  // sidecar vision: image rows pass through (gate * 0), as model.py's token_mask
     img_runs(p.a_cur + p.r0, n, [&](size_t, int i0, int i1) {
       for (int r = 0; r < kRanks; ++r)
         CUDA_CHECK(cudaMemset2DAsync(p.e_part + ((size_t)r * n + i0) * kEngramPartBytes + 32, kEngramPartBytes, 0,
                                      (size_t)kEngramSeg * 2, i1 - i0, st));
     });
-  ops::engram_combine(p.x, p.e_part, n, p.x, st);
+  ops::engram_combine(p.x, p.e_part, n, p.x, st, p.vis ? vmask_d + p.r0 : nullptr);  // native image rows pass through
   (void)M;
 }
 
@@ -834,8 +834,10 @@ void Model::Impl::ffn_p(int L, int M) {
   if (pr) prof_rec(p, Prefill::kPrRouter, st);
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
+    // image positions select with bias_vl (the reference's MoE gate)
+    const bool vl = p.vis && w.gate_bias_vl;
     dsk::router_topk(p.gl, w.gate_bias, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
-                     kRouteScale, st);
+                     kRouteScale, st, vl ? w.gate_bias_vl : nullptr, vl ? vmask_d + r0 : nullptr);
     if (!img_span.empty() && w.gate_bias_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
       img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
         dsk::router_topk(p.gl + (size_t)i0 * kExperts, w.gate_bias_vl, i1 - i0, kExperts,
@@ -1023,6 +1025,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     i += cnt;
   }
   ops::iota(p.pos, s, M, st);
+  p.vis = vis_mask(s, M);  // the replay's image positions route with bias_vl too
   for (int L = 20; L < kLayers; ++L) {
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
@@ -1067,12 +1070,14 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
   std::memcpy(p.tok_h, hist.data() + a, (size_t)M * 4);
   p.a_cur = a;
-  if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
+  p.vis = vis_rows(a, M, p.tok_h);  // native image spans: ids become <​｜deepseek_image｜>, rows the tower's
+  if (!img_span.empty())  // sidecar vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
     for (int i = 0; i < M; ++i)
       if (p.tok_h[i] < 0) p.tok_h[i] = 129264;
   CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
   ops::iota(p.pos, a, M, st);
   if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+  if (p.vis && p.n > 0) vis_embed(p.r0, p.n, p.x);
   if (!img_span.empty() && p.n > 0)
     img_runs(a + p.r0, p.n, [&](size_t k, int i0, int i1) {
       const size_t row = img_row0[k] + (size_t)(a + p.r0 + i0 - img_span[k].first);
@@ -1128,7 +1133,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
     n = n_steps;
     if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
-    const int32_t t = hist[a + M - 1] < 0 ? 129264 : hist[a + M - 1];  // vision: -1 marks an image position
+    const int32_t t = image_id(hist[a + M - 1]) ? kImageTokenId : hist[a + M - 1];
     next_in(n, 1, a + M - 1, &t, *sp);
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);

@@ -126,6 +126,28 @@ void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
   }
 }
 
+void bcast_images(comm::Ring& ring, const Cmd& c, std::vector<ImageCmd>& h, std::vector<uint8_t>& px, int rank) {
+  h.resize(c.n);
+  bcast_payload(ring, h.data(), h.size() * sizeof(ImageCmd), rank);
+  size_t bytes = 0;
+  for (const ImageCmd& x : h) {
+    if (!x.grid().valid()) die("cmd: bad image grid at %d", x.pos);
+    bytes += x.grid().pixel_bytes();
+  }
+  px.resize(bytes);
+  bcast_payload(ring, px.data(), bytes, rank);
+}
+
+void run_images(model::Model& m, const std::vector<ImageCmd>& h, const std::vector<uint8_t>& px) {
+  std::vector<model::Model::ImageIn> in;
+  size_t off = 0;
+  for (const ImageCmd& x : h) {
+    in.push_back({x.pos, x.grid(), px.data() + off});
+    off += x.grid().pixel_bytes();
+  }
+  m.set_images(in);
+}
+
 model::Ctl to_ctl(const Cmd& c) {
   model::Ctl t{};
   t.op = model::kOpStep;
@@ -1158,7 +1180,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       std::vector<int32_t> pr(std::max(0, c.n_pred));  // copy drafts: the request's prediction
       if (c.n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
       set_prediction(m.slot(), pr.data(), (int)pr.size());
-    } else if (c.op == kCmdImages) {
+    } else if (c.op == kCmdImages) {  // sidecar vision
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, nullptr);
       } else {
@@ -1170,6 +1192,13 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
         bcast_payload(ring, img.data(), img.size() * 2, rank);
         m.set_images(c.n, lh.data(), lh.data() + c.n, img.data());
       }
+    } else if (c.op == kCmdNativeImages) {  // native vision
+      std::vector<ImageCmd> h;
+      std::vector<uint8_t> px;
+      bcast_images(ring, c, h, px, rank);
+      wd.started = now_s();
+      run_images(m, h, px);
+      wd.started = 0;
     } else if (c.op == kCmdPrefill) {
       wd.started = now_s();
       const uint64_t n = run_prefill(m, c);
