@@ -31,6 +31,8 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub model_name: String,
+    /// The abliterated variant's name, served beside model_name (empty: one model only).
+    pub ablit_model_name: String,
     pub api_key: Option<String>,
     /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
     pub max_tokens_cap: u32,
@@ -360,11 +362,11 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-fn model_object(app: &App) -> Value {
+fn model_object(app: &App, id: &str) -> Value {
     let max_len = app.engine.info().map(|i| i.max_context);
     json!({
-        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len
+        "id": id, "object": "model", "created": 0, "owned_by": "dsgb10",
+        "root": id, "max_model_len": max_len
     })
 }
 
@@ -372,7 +374,11 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let body = json!({"object": "list", "data": [model_object(&app)]});
+    let mut data = vec![model_object(&app, &app.cfg.model_name)];
+    if !app.cfg.ablit_model_name.is_empty() {
+        data.push(model_object(&app, &app.cfg.ablit_model_name));
+    }
+    let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -380,20 +386,22 @@ async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    if id != app.cfg.model_name {
+    if id != app.cfg.model_name && (app.cfg.ablit_model_name.is_empty() || id != app.cfg.ablit_model_name) {
         let body = json!({"error": {
             "message": format!("The model '{id}' does not exist"),
             "type": "invalid_request_error", "param": "model", "code": "model_not_found"
         }});
         return (StatusCode::NOT_FOUND, [("content-type", "application/json")], body.to_string()).into_response();
     }
-    (StatusCode::OK, [("content-type", "application/json")], model_object(&app).to_string()).into_response()
+    (StatusCode::OK, [("content-type", "application/json")], model_object(&app, &id).to_string()).into_response()
 }
 
 // ------------------------------------------------------------------ request → prompt
 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
+    /// the request's `model` field (empty when it sent none): names the variant
+    pub model: String,
     pub prompt: String,
     pub mode: ThinkingMode,
     pub tools: bool,
@@ -985,7 +993,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             }
         }
     };
+    let model = r.get("model").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(Prepared {
+        model,
         prompt,
         mode,
         tools: !tools.is_empty(),
@@ -1359,10 +1369,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
+    // model name -> variant: the abliterated name selects the rank-1 projection, anything else stock
+    let ablit: u32 = if p.model.is_empty() { 0 } else { (p.model == app.cfg.ablit_model_name) as u32 };
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let parts = p.prediction.clone();
+        let variant = ablit as u8;
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
@@ -1377,7 +1390,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = t.plan_variant(&text, &app2.tok, app2.cfg.tokenize_threads, variant);
             (plan, released, pred)
         })
         .await
@@ -1434,7 +1447,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
             | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
-            | if images.is_empty() { 0 } else { crate::protocol::FLAG_NATIVE_IMAGES },
+            | if images.is_empty() { 0 } else { crate::protocol::FLAG_NATIVE_IMAGES }
+            | if ablit == 1 { crate::protocol::FLAG_ABLIT } else { 0 },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -1920,6 +1934,7 @@ pub(crate) mod tests {
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {
             model_name: "m".into(),
+            ablit_model_name: "a".into(),
             api_key: None,
             max_tokens_cap: 32768,
             prediction: true,

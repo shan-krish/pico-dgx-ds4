@@ -23,7 +23,7 @@ pub const T_DONE: u16 = 0x83;
 pub const FLAG_SEED: u32 = 1;
 pub const FLAG_KEEP: u32 = 2;
 pub const FLAG_LOGPROBS: u32 = 4;
-/// vision: the image part (vision::payload) follows prompt[]
+/// sidecar vision: the image part (vision::payload) follows prompt[]
 pub const FLAG_IMAGES: u32 = 8;
 /// copy drafts: the client's `prediction` as token ids after prompt[], their count in the header's
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
@@ -33,6 +33,8 @@ pub const FLAG_PREDICTION: u32 = 16;
 pub const FLAG_EXACT: u32 = 32;
 /// Native vision: the prompt is followed by uint32 n_images and each image's ImageHeader and pixels.
 pub const FLAG_NATIVE_IMAGES: u32 = 64;
+/// This request's session is served by the abliterated variant (engine: Options::ablit).
+pub const FLAG_ABLIT: u32 = 128;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;

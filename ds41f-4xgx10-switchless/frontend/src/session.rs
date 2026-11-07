@@ -23,6 +23,9 @@ const MIN_SHARED: usize = 64;
 const PROMPT_SLACK: usize = 16;
 
 struct Session {
+    /// 0 stock, 1 abliterated: a session's KV is computed under one variant, and a session
+    /// of one variant is never matched, forked or reused by the other
+    variant: u8,
     text: String,
     ids: Vec<u32>,
     /// ends[i] = byte length of the text of ids[..=i]
@@ -248,7 +251,8 @@ impl SessionTable {
                 continue; // another tokenizer's ids
             }
             let prompt_ids_len = ids.len();
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, prompt_ids_len, img_sigs: Vec::new(), busy: false, last_used, t_used });
+            got.insert(id, Session { variant: (id & 1) as u8, text: text.to_string(), ids, ends, prompt_len, prompt_ids_len,
+                                     img_sigs: Vec::new(), busy: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -261,20 +265,25 @@ impl SessionTable {
         Ok(k)
     }
 
-    fn new_id(&mut self) -> u64 {
-        let id = self.next_id;
+    fn new_id(&mut self, variant: u8) -> u64 {
+        let id = (self.next_id << 1) | (variant as u64 & 1);  // the variant is part of the id
         self.next_id += 1;
         id
     }
 
-    /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    /// Choose the session and the token ids for a prompt (stock variant).
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_variant(text, tok, threads, 0)
+    }
+
+    /// Choose the session and the token ids for a prompt under `variant`. The chosen session is busy
+    /// until `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    pub fn plan_variant(&mut self, text: &str, tok: &Tokenizer, threads: usize, variant: u8) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
-            if !s.img_sigs.is_empty() {
-                continue;
+            if !s.img_sigs.is_empty() || s.variant != variant {
+                continue;  // the other variant's KV (or a sidecar-image session) is not ours to reuse
             }
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
             if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
@@ -283,7 +292,7 @@ impl SessionTable {
         }
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
         let (mut plan, cut) = match best {
-            None => (Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
+            None => (Plan { session_id: self.new_id(variant), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
             Some((sid, mut shared)) => {
                 while !text.is_char_boundary(shared) {
                     shared -= 1;
@@ -309,7 +318,7 @@ impl SessionTable {
                 let plan = if in_place {
                     Plan { session_id: sid, base_session_id: 0, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
                 } else {
-                    Plan { session_id: self.new_id(), base_session_id: sid, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
+                    Plan { session_id: self.new_id(variant), base_session_id: sid, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
                 };
                 (plan, cut.0)
             }
@@ -323,6 +332,7 @@ impl SessionTable {
         }
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            variant,
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
@@ -384,7 +394,7 @@ impl SessionTable {
         }
         let plan = match best {
             None => Plan {
-                session_id: self.new_id(),
+                session_id: self.new_id(0),
                 base_session_id: 0,
                 reused: 0,
                 ids: expanded_ids.to_vec(),
@@ -407,7 +417,7 @@ impl SessionTable {
                     }
                 } else {
                     Plan {
-                        session_id: self.new_id(),
+                        session_id: self.new_id(0),
                         base_session_id: sid,
                         reused: m,
                         ids: expanded_ids.to_vec(),
@@ -420,6 +430,7 @@ impl SessionTable {
         };
         let clock = self.clock;
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            variant: 0,
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),

@@ -48,6 +48,8 @@ enum SubmitFlags : uint32_t {
   kFlagExact = 32,
   // native vision (docs/vision.md): the prompt is followed by uint32 n_images, then n_images x (ImageHeader, pixels)
   kFlagNativeImages = 64,
+  // this session's requests are served by the abliterated variant (Options::ablit)
+  kFlagAblit = 128,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);

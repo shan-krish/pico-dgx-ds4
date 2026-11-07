@@ -773,6 +773,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     if (pr) prof_rec(p, Prefill::kPrWob, st);
     dsk::gemm_mxf4_k64_p(p.oq, p.os, M, w.wob_4, w.sob_4, kDim, kOPart, p.part, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
+    // Dual-variant serving: the chunk's rows are all one session's, so one table entry decides.
+    if (ablit_on && L >= ablit_lo && L <= ablit_hi)
+      dsk::ablit_rows(p.sub, kDim, d_r, host_lam[L], nullptr, nullptr, n, kMaxSlots, cur_all_var, st);
     if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
     if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
   } else {
@@ -796,6 +799,9 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       for (int k = 0; k < kRanks; ++k)
         if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
       dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+      // Dual-variant serving: the chunk's rows are all one session's, so one table entry decides.
+      if (ablit_on && L >= ablit_lo && L <= ablit_hi)
+        dsk::ablit_rows(p.sub, kDim, d_r, host_lam[L], nullptr, nullptr, n, kMaxSlots, cur_all_var, st);
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
     } else if (pr) {
@@ -1066,6 +1072,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   }
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
   const int slot = (int)(n_steps % ops::kOutSlots);
+  cur_row_slot = nullptr;  // a chunk is one session
+  cur_all_var = (cur_unit >= 0 && cur_unit < kMaxSlots) ? host_slot_var[cur_unit] : 0;
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
   std::memcpy(p.tok_h, hist.data() + a, (size_t)M * 4);
