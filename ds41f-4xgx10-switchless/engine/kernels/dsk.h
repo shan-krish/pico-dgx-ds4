@@ -361,7 +361,13 @@ bool moe_prefill_fuses(int M);
 // reduce_scatter_rows_f32 and an fp32 -> bf16 rounding, without the fp32 outputs' trip through
 // memory. One kernel of `blocks` blocks of 256 threads on st, every rank in the same order.
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                    __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
+                    __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32,
+                    const __nv_bfloat16* sh_sub = nullptr, bool bf16_wire = false);
+void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
+                         int cols, cudaStream_t st);
+void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,
+                  const __nv_bfloat16* sh_sub, int M, int E, int rq, int col0, int cols, __nv_bfloat16* out,
+                  size_t ld_out, bool bf16_wire, cudaStream_t st, int blocks = 32);
 
 // ---- the decode step's L2 prefetch (l2pf.cu) ------------------------------------------------------
 // While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the

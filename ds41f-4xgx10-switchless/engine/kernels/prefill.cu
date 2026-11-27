@@ -1371,42 +1371,71 @@ __global__ void __launch_bounds__(128) k_moe_combine(MoePArgs a) {
 // 0 as k_moe_combine adds them (zeros past M). This rank's quarter of the four contributions is summed
 // in rank order (comm's sum4_f32) and rounded to bf16.
 struct CombRsArgs {
-  const __nv_bfloat16 *dout, *shout;
+  const __nv_bfloat16 *dout, *shout, *sh_sub;
   const int* pos_srt;
   int M, rq, c0, cols;
   __nv_bfloat16* out;
   size_t ld_out;
 };
 
+template <bool kBf16Wire>
 __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, CombRsArgs a, uint32_t piece) {
   const uint64_t s0 = comm::next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
-  const size_t qbytes = (size_t)a.rq * a.cols * 4, npieces = (qbytes + piece - 1) / piece;
+  constexpr size_t kElemB = kBf16Wire ? 2 : 4;
+  const size_t qbytes = (size_t)a.rq * a.cols * kElemB, npieces = (qbytes + piece - 1) / piece;
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
-  auto sums = [&](int m, int col) {
+  auto sums4 = [&](int m, int col) {
     float s[4] = {0.f, 0.f, 0.f, 0.f};
     if (m < a.M) {
       int pos[kTopK];
 #pragma unroll
       for (int k = 0; k < kTopK; ++k) pos[k] = __ldg(a.pos_srt + m * kTopK + k);
-      uint2 v[kTopK + 1];
+      uint2 v[kTopK];
 #pragma unroll
       for (int k = 0; k < kTopK; ++k) v[k] = __ldcs(reinterpret_cast<const uint2*>(a.dout + (size_t)pos[k] * kDimP + col));
-      v[kTopK] = __ldcs(reinterpret_cast<const uint2*>(a.shout + (size_t)m * kDimP + col));
 #pragma unroll
-      for (int k = 0; k <= kTopK; ++k)
+      for (int k = 0; k < kTopK; ++k)
         s[0] += bf16_lo(v[k].x), s[1] += bf16_hi(v[k].x), s[2] += bf16_lo(v[k].y), s[3] += bf16_hi(v[k].y);
+      if (a.shout) {
+        const uint2 sv = __ldcs(reinterpret_cast<const uint2*>(a.shout + (size_t)m * kDimP + col));
+        s[0] += bf16_lo(sv.x), s[1] += bf16_hi(sv.x), s[2] += bf16_lo(sv.y), s[3] += bf16_hi(sv.y);
+      }
     }
     return make_uint4(__float_as_uint(s[0]), __float_as_uint(s[1]), __float_as_uint(s[2]), __float_as_uint(s[3]));
+  };
+  auto sums8_bf16 = [&](int m, int col) {
+    float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (m < a.M) {
+      int pos[kTopK];
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) pos[k] = __ldg(a.pos_srt + m * kTopK + k);
+      uint4 v[kTopK];
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) v[k] = __ldcs(reinterpret_cast<const uint4*>(a.dout + (size_t)pos[k] * kDimP + col));
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) {
+        s[0] += bf16_lo(v[k].x), s[1] += bf16_hi(v[k].x), s[2] += bf16_lo(v[k].y), s[3] += bf16_hi(v[k].y);
+        s[4] += bf16_lo(v[k].z), s[5] += bf16_hi(v[k].z), s[6] += bf16_lo(v[k].w), s[7] += bf16_hi(v[k].w);
+      }
+      if (a.shout) {
+        const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+        s[0] += bf16_lo(sv.x), s[1] += bf16_hi(sv.x), s[2] += bf16_lo(sv.y), s[3] += bf16_hi(sv.y);
+        s[4] += bf16_lo(sv.z), s[5] += bf16_hi(sv.z), s[6] += bf16_lo(sv.w), s[7] += bf16_hi(sv.w);
+      }
+    }
+    return make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
+                      pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
   };
   auto copy = [&](size_t i, uint64_t s) {
     const uint32_t pl = len(i) / 16;
     uint4* sb = (uint4*)comm::send_buf(ch, s);
     for (uint32_t j = t0; j < pl; j += stride) {
-      const size_t e = (i * piece + (size_t)j * 16) / 4;  // element of the quarter's stream
+      const size_t e = (i * piece + (size_t)j * 16) / kElemB;
       const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);
 #pragma unroll 1
-      for (int k = 0; k < 4; k++) sb[(size_t)k * pl + j] = sums(k * a.rq + r, col);
+      for (int k = 0; k < 4; k++)
+        sb[(size_t)k * pl + j] = kBf16Wire ? sums8_bf16(k * a.rq + r, col) : sums4(k * a.rq + r, col);
     }
   };
   copy(0, s0);
@@ -1419,13 +1448,300 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
     const uint32_t pl = len(i) / 16;
     const size_t qoff = (size_t)ch.rank * pl * 16;
     for (uint32_t j = t0; j < pl; j += stride) {
-      const float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
-      const size_t e = (i * piece + (size_t)j * 16) / 4;
+      const size_t e = (i * piece + (size_t)j * 16) / kElemB;
       const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);
-      *reinterpret_cast<uint2*>(a.out + (size_t)r * a.ld_out + col) = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+      if constexpr (!kBf16Wire) {
+        float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+        if (a.sh_sub) {
+          const uint2 sv = *reinterpret_cast<const uint2*>(a.sh_sub + (size_t)r * a.ld_out + col);
+          v.x += bf16_lo(sv.x), v.y += bf16_hi(sv.x), v.z += bf16_lo(sv.y), v.w += bf16_hi(sv.y);
+        }
+        *reinterpret_cast<uint2*>(a.out + (size_t)r * a.ld_out + col) =
+            make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+      } else {
+        float f[8];
+        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+        if (a.sh_sub) {
+          const uint4 sv = *reinterpret_cast<const uint4*>(a.sh_sub + (size_t)r * a.ld_out + col);
+          f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
+          f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+        }
+        *reinterpret_cast<uint4*>(a.out + (size_t)r * a.ld_out + col) =
+            make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
+                       pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
+      }
     }
     if (i + 2 < npieces) {
-      if (i > 0) comm::wait_posted(ch, s + 1);  // s - 1's send buffer, as in comm's reduce_scatter_bulk_kernel
+      if (i > 0) comm::wait_posted(ch, s + 1);
+      copy(i + 2, s + 2);
+    }
+  }
+  comm::finish_grid(ch, s0 + npieces - 1);
+}
+
+// Fire-and-forget coalesced L2 atomic adds (sm_90+/sm_121a PTX).
+__device__ __forceinline__ void red_add_f32x2(float* p, float v0, float v1) {
+  asm volatile("red.global.add.v2.f32 [%0], {%1, %2};" ::"l"(p), "f"(v0), "f"(v1) : "memory");
+}
+__device__ __forceinline__ void red_add_bf16x2(__nv_bfloat16* p, float v0, float v1) {
+  const uint32_t pk = pack_bf16x2(v0, v1);
+  asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" ::"l"(p), "r"(pk) : "memory");
+}
+
+// Direct L2-resident atomic-strip down kernel: accumulates routed expert outputs straight into
+// y_strip [M][cols] (fp32 or bf16, zeroed before launch) with zero b.dout DRAM traffic.
+constexpr int kDownAtSmem = kTileRows * kInterP + kTileRows * kKB2P + kTileRows * 4;
+
+template <int D, bool H, bool CS, bool kBf16Strip>
+__global__ void __launch_bounds__(128) k_moe_down_g_at(MoePArgs a, void* __restrict__ y_strip_v, int strip_cols) {
+  constexpr int LDA = kInterP, NS = kP2P;
+  static_assert(NS % D == 0, "the ring holds whole steps of a column block");
+  extern __shared__ __align__(16) uint8_t dsm[];
+  uint8_t* sA = dsm;
+  uint8_t* sS = dsm + kTileRows * LDA;
+  int* sTok = reinterpret_cast<int*>(dsm + kTileRows * LDA + kTileRows * kKB2P);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int tile = blockIdx.y;
+  const int4 te = a.tiles[tile];
+  if (tile >= *a.ntiles) return;
+  const int cb1 = a.cb0 + blockIdx.x * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
+  const int e = te.x, base = te.y, rows = te.z;
+  const int mt = (rows + 15) / 16;
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kTileRows), pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  if (tid < rows) sTok[tid] = a.perm_tok[base + tid];
+  const uint32_t sA0 = smem_addr(sA);
+  for (int i = tid; i < kTileRows * (LDA / 16); i += 128) {
+    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
+    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
+                  a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
+  }
+  cp_async_commit();
+  for (int i = tid; i < kTileRows * kKB2P; i += 128) {
+    const int r = i / kKB2P;
+    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + i % kKB2P] : 127;
+  }
+  // Preload 1-bit scale code flags for all blocks in this CTA's group (nb <= 10)
+  uint32_t fl_arr[10][2];
+  const uint32_t* c0 = nullptr;
+  if constexpr (CS) {
+    c0 = a.w.c2.code + ((size_t)e * kT2P + cb1 * 8 + 2 * warp) * kB2P;
+    for (int b = 0; b < nb; ++b) {
+      fl_arr[b][0] = __ldg(c0 + (size_t)(8 * b + 0) * kB2P + kP2P);
+      fl_arr[b][1] = __ldg(c0 + (size_t)(8 * b + 1) * kB2P + kP2P);
+    }
+  }
+  const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
+  const uint8_t* s0 = a.w.s2 + (size_t)e * kS2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 8 + g) * 4;
+  uint4 w[D][2];
+  uint32_t s[D][2];
+  auto load = [&](int j, int b, int p) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const size_t st = (size_t)(8 * b + i) * kP2P + p;
+      w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      if constexpr (CS)
+        s[j][i] = ldg32_sel<H>(fl_arr[b][i], 1u << p, s0 + st * 32, c0 + (size_t)(8 * b + i) * kB2P + p, pol_w);
+      else
+        s[j][i] = ldg32<H>(s0 + st * 32, pol_w);
+    }
+  };
+#pragma unroll
+  for (int j = 0; j < D; ++j) load(j, 0, j);
+  cp_async_wait<0>();
+  __syncthreads();
+  float acc[4][4][4];
+  for (int b = 0; b < nb; ++b) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
+#pragma unroll
+    for (int p = 0; p < NS; ++p) {
+      constexpr int kD = D;
+      const int j = p % kD;
+      uint32_t sw[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sw[i] = s[j][i];
+        if constexpr (CS)
+          if (!(fl_arr[b][i] >> p & 1u)) sw[i] = ((s[j][i] >> g) & 0x01010101u) + a.w.c2.base4;
+      }
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        const int unit = 2 * p + blk;
+        uint32_t af[4][4], sfa[4];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          if (mi >= mt) break;
+          const int r = mi * 16 + g;
+          const int off = 32 * (unit ^ ((r >> 1) & 1)) + 8 * t;
+          const uint2 lo = *reinterpret_cast<const uint2*>(sA + r * LDA + off);
+          const uint2 hi = *reinterpret_cast<const uint2*>(sA + (r + 8) * LDA + off);
+          af[mi][0] = lo.x, af[mi][1] = hi.x, af[mi][2] = lo.y, af[mi][3] = hi.y;
+          sfa[mi] = sS[(mi * 16 + g + 8 * (lane & 1)) * kKB2P + unit];
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const uint32_t word = (&w[j][i].x)[2 * h + blk];
+            const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+            const uint32_t sfb = (sw[i] >> (8 * (2 * h + blk))) & 0xFFu;
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi)
+              if (mi < mt)
+                mma_e4m3_e2m1(acc[mi][2 * i + h], af[mi][0], af[mi][1], af[mi][2], af[mi][3], b0, b1, sfa[mi], sfb);
+          }
+      }
+      if (b + (p + D) / NS < nb) load(j, b + (p + D) / NS, (p + D) % NS);
+    }
+    const int c_off = (cb1 - a.cb0 + b) * 128 + 32 * warp + 2 * t;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      if (mi >= mt) break;
+      const int r0 = mi * 16 + g, r1 = r0 + 8;
+      if (r0 < rows) {
+        const size_t idx0 = (size_t)sTok[r0] * strip_cols + c_off;
+        if constexpr (kBf16Strip) {
+          __nv_bfloat16* p0 = static_cast<__nv_bfloat16*>(y_strip_v) + idx0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_bf16x2(p0 + 8 * j, acc[mi][j][0], acc[mi][j][1]);
+        } else {
+          float* p0 = static_cast<float*>(y_strip_v) + idx0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_f32x2(p0 + 8 * j, acc[mi][j][0], acc[mi][j][1]);
+        }
+      }
+      if (r1 < rows) {
+        const size_t idx1 = (size_t)sTok[r1] * strip_cols + c_off;
+        if constexpr (kBf16Strip) {
+          __nv_bfloat16* p1 = static_cast<__nv_bfloat16*>(y_strip_v) + idx1;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_bf16x2(p1 + 8 * j, acc[mi][j][2], acc[mi][j][3]);
+        } else {
+          float* p1 = static_cast<float*>(y_strip_v) + idx1;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_f32x2(p1 + 8 * j, acc[mi][j][2], acc[mi][j][3]);
+        }
+      }
+    }
+  }
+}
+
+struct StripRsArgs {
+  const void* y_strip;
+  const __nv_bfloat16 *shout, *sh_sub;
+  int M, rq, c0, cols;
+  __nv_bfloat16* out;
+  size_t ld_out;
+};
+
+template <bool kBf16Strip, bool kBf16Wire>
+__global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, StripRsArgs a, uint32_t piece) {
+  const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  constexpr size_t kElemB = kBf16Wire ? 2 : 4;
+  const size_t qbytes = (size_t)a.rq * a.cols * kElemB, npieces = (qbytes + piece - 1) / piece;
+  auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
+  auto copy = [&](size_t i, uint64_t s) {
+    const uint32_t pl = len(i) / 16;
+    uint4* sb = (uint4*)comm::send_buf(ch, s);
+    for (uint32_t j = t0; j < pl; j += stride) {
+      const size_t e = (i * piece + (size_t)j * 16) / kElemB;
+      const int r = (int)(e / a.cols), lc = (int)(e % a.cols), col = a.c0 + lc;
+#pragma unroll 1
+      for (int k = 0; k < 4; ++k) {
+        const int m = k * a.rq + r;
+        uint4 outv = make_uint4(0, 0, 0, 0);
+        if (m < a.M) {
+          if constexpr (kBf16Strip && kBf16Wire) {
+            // Fast path: 16B streaming load of 8 bf16 straight from L2 strip into send_buf!
+            outv = __ldcs(reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(a.y_strip) +
+                                                         (size_t)m * a.cols + lc));
+            if (a.shout) {
+              const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+              outv = make_uint4(pack_bf16x2(bf16_lo(outv.x) + bf16_lo(sv.x), bf16_hi(outv.x) + bf16_hi(sv.x)),
+                                pack_bf16x2(bf16_lo(outv.y) + bf16_lo(sv.y), bf16_hi(outv.y) + bf16_hi(sv.y)),
+                                pack_bf16x2(bf16_lo(outv.z) + bf16_lo(sv.z), bf16_hi(outv.z) + bf16_hi(sv.z)),
+                                pack_bf16x2(bf16_lo(outv.w) + bf16_lo(sv.w), bf16_hi(outv.w) + bf16_hi(sv.w)));
+            }
+          } else if constexpr (kBf16Strip && !kBf16Wire) {
+            const uint2 v = __ldcs(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(a.y_strip) +
+                                                                  (size_t)m * a.cols + lc));
+            float f0 = bf16_lo(v.x), f1 = bf16_hi(v.x), f2 = bf16_lo(v.y), f3 = bf16_hi(v.y);
+            if (a.shout) {
+              const uint2 sv = __ldcs(reinterpret_cast<const uint2*>(a.shout + (size_t)m * kDimP + col));
+              f0 += bf16_lo(sv.x), f1 += bf16_hi(sv.x), f2 += bf16_lo(sv.y), f3 += bf16_hi(sv.y);
+            }
+            outv = make_uint4(__float_as_uint(f0), __float_as_uint(f1), __float_as_uint(f2), __float_as_uint(f3));
+          } else if constexpr (!kBf16Strip && !kBf16Wire) {
+            outv = __ldcs(reinterpret_cast<const uint4*>(static_cast<const float*>(a.y_strip) +
+                                                         (size_t)m * a.cols + lc));
+            if (a.shout) {
+              const uint2 sv = __ldcs(reinterpret_cast<const uint2*>(a.shout + (size_t)m * kDimP + col));
+              float f0 = __uint_as_float(outv.x) + bf16_lo(sv.x);
+              float f1 = __uint_as_float(outv.y) + bf16_hi(sv.x);
+              float f2 = __uint_as_float(outv.z) + bf16_lo(sv.y);
+              float f3 = __uint_as_float(outv.w) + bf16_hi(sv.y);
+              outv = make_uint4(__float_as_uint(f0), __float_as_uint(f1), __float_as_uint(f2), __float_as_uint(f3));
+            }
+          } else {
+            const uint4 v0 = __ldcs(reinterpret_cast<const uint4*>(static_cast<const float*>(a.y_strip) +
+                                                                   (size_t)m * a.cols + lc));
+            const uint4 v1 = __ldcs(reinterpret_cast<const uint4*>(static_cast<const float*>(a.y_strip) +
+                                                                   (size_t)m * a.cols + lc + 4));
+            float f[8] = {__uint_as_float(v0.x), __uint_as_float(v0.y), __uint_as_float(v0.z), __uint_as_float(v0.w),
+                          __uint_as_float(v1.x), __uint_as_float(v1.y), __uint_as_float(v1.z), __uint_as_float(v1.w)};
+            if (a.shout) {
+              const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+              f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
+              f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+            }
+            outv = make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
+                              pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
+          }
+        }
+        sb[(size_t)k * pl + j] = outv;
+      }
+    }
+  };
+  copy(0, s0);
+  comm::post_grid(ch, s0, 4 * len(0), comm::kOpReduceScatter);
+  if (npieces > 1) copy(1, s0 + 1);
+  for (size_t i = 0; i < npieces; i++) {
+    const uint64_t s = s0 + i;
+    comm::wait_all(ch, s);
+    if (i + 1 < npieces) comm::post_grid(ch, s + 1, 4 * len(i + 1), comm::kOpReduceScatter);
+    const uint32_t pl = len(i) / 16;
+    const size_t qoff = (size_t)ch.rank * pl * 16;
+    for (uint32_t j = t0; j < pl; j += stride) {
+      const size_t e = (i * piece + (size_t)j * 16) / kElemB;
+      const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);
+      if constexpr (!kBf16Wire) {
+        float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+        if (a.sh_sub) {
+          const uint2 sv = *reinterpret_cast<const uint2*>(a.sh_sub + (size_t)r * a.ld_out + col);
+          v.x += bf16_lo(sv.x), v.y += bf16_hi(sv.x), v.z += bf16_lo(sv.y), v.w += bf16_hi(sv.y);
+        }
+        *reinterpret_cast<uint2*>(a.out + (size_t)r * a.ld_out + col) =
+            make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+      } else {
+        float f[8];
+        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+        if (a.sh_sub) {
+          const uint4 sv = *reinterpret_cast<const uint4*>(a.sh_sub + (size_t)r * a.ld_out + col);
+          f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
+          f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+        }
+        *reinterpret_cast<uint4*>(a.out + (size_t)r * a.ld_out + col) =
+            make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
+                       pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
+      }
+    }
+    if (i + 2 < npieces) {
+      if (i > 0) comm::wait_posted(ch, s + 1);
       copy(i + 2, s + 2);
     }
   }
@@ -1693,13 +2009,63 @@ bool moe_prefill_fuses(int M) {
 }
 
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                    __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks) {
-  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 4)
+                    __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks, const __nv_bfloat16* sh_sub,
+                    bool bf16_wire) {
+  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8)
     die("moe_combine_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
   const MoePWs b = carve(ws, M, E);
-  CombRsArgs a{b.dout, b.shout, b.pos_srt, M, rq, col0, cols, out, ld_out};
+  CombRsArgs a{b.dout, sh_sub ? nullptr : b.shout, sh_sub, b.pos_srt, M, rq, col0, cols, out, ld_out};
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  k_moe_combine_rs<<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
+  const uint32_t piece = (ch.cap / 4) & ~63u;
+  if (bf16_wire)
+    k_moe_combine_rs<true><<<blocks, 256, 0, st>>>(ch, a, piece);
+  else
+    k_moe_combine_rs<false><<<blocks, 256, 0, st>>>(ch, a, piece);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
+                         int cols, cudaStream_t st) {
+  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || cols > 1280)
+    die("moe_prefill_down_at: columns %d +%d", col0, cols);
+  const MoePWs b = carve(ws, M, E);
+  const int P = M * kTopK, maxt = E + P / kTileRows + 1;
+  const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
+  const int cb0 = col0 / 128, ncb = cols / 128;
+  MoePArgs a{nullptr, nullptr, nullptr, nullptr, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok,
+             b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, cb0, ncb, l2, ncb, 0};
+  const bool h = l2 != 0, cs2 = w.c2.code != nullptr;
+  using K = void (*)(MoePArgs, void*, int);
+  static const K ks[2][2][2][2] = {
+      {{{k_moe_down_g_at<3, false, false, false>, k_moe_down_g_at<3, false, false, true>},
+        {k_moe_down_g_at<3, false, true, false>, k_moe_down_g_at<3, false, true, true>}},
+       {{k_moe_down_g_at<3, true, false, false>, k_moe_down_g_at<3, true, false, true>},
+        {k_moe_down_g_at<3, true, true, false>, k_moe_down_g_at<3, true, true, true>}}},
+      {{{k_moe_down_g_at<9, false, false, false>, k_moe_down_g_at<9, false, false, true>},
+        {k_moe_down_g_at<9, false, true, false>, k_moe_down_g_at<9, false, true, true>}},
+       {{k_moe_down_g_at<9, true, false, false>, k_moe_down_g_at<9, true, false, true>},
+        {k_moe_down_g_at<9, true, true, false>, k_moe_down_g_at<9, true, true, true>}}},
+  };
+  launch_pdl(ks[g_tune.dring == 9][h][cs2][bf16_strip], dim3(1, maxt), dim3(128), kDownAtSmem, st, true, a, y_strip,
+             cols);
+}
+
+void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,
+                  const __nv_bfloat16* sh_sub, int M, int E, int rq, int col0, int cols, __nv_bfloat16* out,
+                  size_t ld_out, bool bf16_wire, cudaStream_t st, int blocks) {
+  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8)
+    die("moe_strip_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
+  const MoePWs b = carve(ws, M, E);
+  StripRsArgs a{y_strip, add_ws_shout ? b.shout : nullptr, sh_sub, M, rq, col0, cols, out, ld_out};
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  const uint32_t piece = (ch.cap / 4) & ~63u;
+  if (bf16_strip) {
+    if (bf16_wire) k_moe_strip_rs<true, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+    else k_moe_strip_rs<true, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+  } else {
+    if (bf16_wire) k_moe_strip_rs<false, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+    else k_moe_strip_rs<false, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -45,11 +45,18 @@ struct PLayer {
   uint8_t *woa = nullptr, *soa = nullptr;         // wo_a [8192][4096] (L1), scales
   uint8_t *wob_all = nullptr, *sob_all = nullptr; // wo_b [5120][8192] (L1, K-interleaved), scales
   float* sink = nullptr;                          // [64]
+  // DP=4 encoder shared expert (DSGB10_PF_SH=1, layers 0..19): overlapped with FFN all-gather
+  uint8_t *sh_w1 = nullptr, *sh_s1 = nullptr, *sh_w3 = nullptr, *sh_s3 = nullptr;
+  uint8_t *sh_w2 = nullptr, *sh_s2 = nullptr;     // [5120][2304] (L1, K-interleaved), scales
 };
 
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
   bool dp_attn = false;      // DSGB10_PF_DP=1: row-sharded 64-head attention on encoder layers 0..19
+  bool dp_sh = false;        // DSGB10_PF_SH=1: replicated shared expert overlapped under FFN all-gather
+  int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10): L2-resident atomic strip combine + RS
+  bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)
+  bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
   bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
   enum ProfStage {
     kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,
@@ -79,8 +86,11 @@ struct Prefill {
   uint32_t* iqsc;
   float* iqw;
   void* moe_ws;
+  uint8_t* ymoe_strip[2]{};   // ping-pong L2-resident strip buffers [M4][kDim/moe_at] (fp32 or bf16)
+  uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
+  bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
-  cudaEvent_t ev_grp[kColGroups], ev_cs;
+  cudaEvent_t ev_grp[16]{}, ev_rs_done[2]{}, ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
   bool vis = false;  // the pass holds image positions (vmask_d / vsrc_d are its rows')
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's

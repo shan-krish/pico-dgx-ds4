@@ -53,7 +53,19 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   {
     const char* dp_e = std::getenv("DSGB10_PF_DP");
     p.dp_attn = dp_e && std::atoi(dp_e) != 0;
-    if (p.dp_attn && rank == 0) std::printf("pf: rank 0: DSGB10_PF_DP=1: row-sharded DP=4 encoder attention (layers 0-19)\n");
+    const char* sh_e = std::getenv("DSGB10_PF_SH");
+    p.dp_sh = sh_e && std::atoi(sh_e) != 0;
+    const char* at_e = std::getenv("DSGB10_PF_MOE_AT");
+    p.moe_at = at_e ? std::atoi(at_e) : 0;
+    if (p.moe_at && p.moe_at != 4 && p.moe_at != 5 && p.moe_at != 8 && p.moe_at != 10)
+      die("DSGB10_PF_MOE_AT=%d: must be 0, 4, 5, 8, or 10", p.moe_at);
+    const char* atb_e = std::getenv("DSGB10_PF_MOE_AT_BF16");
+    p.moe_at_bf16 = atb_e && std::atoi(atb_e) != 0;
+    const char* bf_e = std::getenv("DSGB10_PF_MOE_BF16RS");
+    p.moe_bf16rs = bf_e && std::atoi(bf_e) != 0;
+    if (rank == 0 && (p.dp_attn || p.dp_sh || p.moe_at || p.moe_bf16rs))
+      std::printf("pf: rank 0: dp_attn=%d dp_sh=%d moe_at=%d at_bf16=%d bf16rs=%d\n", (int)p.dp_attn, (int)p.dp_sh,
+                  p.moe_at, (int)p.moe_at_bf16, (int)p.moe_bf16rs);
     const char* pr_e = std::getenv("DSGB10_PF_PROF");
     p.prof = rank == 0 && pr_e && std::atoi(pr_e) != 0;
     if (p.prof) {
@@ -114,11 +126,22 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.topkey = dalloc<uint16_t>((size_t)Q * kIdxTopk);
   p.poolkey = dalloc<uint16_t>((size_t)Q * kPoolBlocks);
   p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
+  if (p.moe_at > 0) {
+    const int scols = kDim / p.moe_at;
+    const size_t elem_b = p.moe_at_bf16 ? 2 : 4;
+    for (int k = 0; k < 2; ++k) p.ymoe_strip[k] = dalloc<uint8_t>((size_t)M4 * scols * elem_b);
+  }
+  if (p.dp_sh) {
+    p.shq_dp = dalloc<uint8_t>((size_t)Q * kRanks * kInterPart);
+    p.shs_dp = dalloc<uint8_t>((size_t)Q * (kRanks * kInterPart / 32));
+    p.sh_sub = dalloc<bf16>((size_t)Q * kDim);
+  }
   {
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
     CUDA_CHECK(cudaStreamCreateWithPriority(&p.cs, cudaStreamNonBlocking, hi));
     for (auto& e : p.ev_grp) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    for (auto& e : p.ev_rs_done) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_cs, cudaEventDisableTiming));
   }
   p.tok_h = halloc<int32_t>(M);
@@ -141,8 +164,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
   uint8_t* tmp = dalloc<uint8_t>((size_t)kHead * kDim * 2);  // a gathered compressor matrix before tiling
-  uint8_t* tmp_wob = p.dp_attn ? dalloc<uint8_t>((size_t)kRanks * kDim * kOPart) : nullptr;
-  uint8_t* tmp_sob = p.dp_attn ? dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32)) : nullptr;
+  uint8_t* tmp_wob = (p.dp_attn || p.dp_sh) ? dalloc<uint8_t>((size_t)kRanks * kDim * kOPart) : nullptr;
+  uint8_t* tmp_sob = (p.dp_attn || p.dp_sh) ? dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32)) : nullptr;
   const size_t ewb = (size_t)kEngramN * kEngramK, esb = (size_t)kEngramN / 32 * (kEngramK / 32);
   for (int L = 0; L < kLayers; ++L) {
     LayerW& w = lw[L];
@@ -174,6 +197,12 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     if (kv_src(L)) {
       g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
       if (w.c_wgate) g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+    }
+    if (p.dp_sh && L < 20) {
+      const size_t sw13 = (size_t)kRanks * kInterPart * kDim, ss13 = (size_t)(kRanks * kInterPart / 32) * (kDim / 32);
+      g.sh_w1 = dalloc<uint8_t>(sw13), g.sh_s1 = dalloc<uint8_t>(ss13);
+      g.sh_w3 = dalloc<uint8_t>(sw13), g.sh_s3 = dalloc<uint8_t>(ss13);
+      g.sh_w2 = dalloc<uint8_t>(sw13), g.sh_s2 = dalloc<uint8_t>(ss13);
     }
     if (engram_layer(L) && store) g.ewkv = dalloc<uint8_t>(kRanks * ewb), g.eskv = dalloc<uint8_t>(kRanks * esb);
   }
@@ -215,6 +244,23 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       if (w.c_wgate) {
         comm::allgather(ch, w.c_wgate, tmp, (size_t)kCompPart * kDim * 2, st);
         dsk::tile_fp8(tmp, g.cgate, kHead, kDim * 2, st);
+      }
+    }
+    if (p.dp_sh && L < 20) {
+      const size_t w13p = (size_t)kInterPart * kDim, s13p = (size_t)(kInterPart / 32) * (kDim / 32);
+      const comm::AgSeg gs[6] = {{w.moe.sh_w1, g.sh_w1, w13p}, {w.moe.sh_s1, g.sh_s1, s13p},
+                                 {w.moe.sh_w3, g.sh_w3, w13p}, {w.moe.sh_s3, g.sh_s3, s13p},
+                                 {w.moe.sh_w2, tmp_wob, w13p}, {w.moe.sh_s2, tmp_sob, s13p}};
+      comm::allgather_multi(ch, gs, 6, st);
+      const size_t krow_p = (size_t)(kInterPart / 64) * 512, krow_f = kRanks * krow_p;
+      const size_t wslice = (size_t)(kDim / 8) * krow_p;
+      const size_t srow_p = kInterPart / 32, srow_f = kRanks * srow_p;
+      const size_t sslice = (size_t)(kDim / 32) * srow_p;
+      for (int r = 0; r < kRanks; ++r) {
+        CUDA_CHECK(cudaMemcpy2DAsync(g.sh_w2 + r * krow_p, krow_f, tmp_wob + r * wslice, krow_p, krow_p, kDim / 8,
+                                     cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpy2DAsync(g.sh_s2 + r * srow_p, srow_f, tmp_sob + r * sslice, srow_p, srow_p, kDim / 32,
+                                     cudaMemcpyDeviceToDevice, st));
       }
     }
     if (engram_layer(L) && store) {
@@ -691,23 +737,35 @@ void Model::Impl::ffn_p(int L, int M) {
                          p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }
+  const bool fuses = dsk::moe_prefill_fuses(M);
+  const bool dp_sh = p.dp_sh && L < 20 && !fuses;
+  const PLayer& g = p.pl[L];
   if (pr) prof_rec(p, Prefill::kPrAgFfn, st);
   // every row's act_quant and routes for the MoE
   const comm::AgSeg ag[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
                              {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
                              {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
                              {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
-  comm::allgather_multi(ch, ag, 4, st);
+  if (dp_sh) {
+    // Overlap replicated shared expert on own n rows with the FFN input all-gather on comm stream
+    cs_after(p, st, 0);
+    comm::allgather_multi(ch, ag, 4, p.cs, 16);
+    if (n > 0) {
+      dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
+                             g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
+      const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
+      dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+    }
+    rs_join(p, st);
+  } else {
+    comm::allgather_multi(ch, ag, 4, st);
+  }
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
 #endif
-  // the MoE (bucketing, shared expert, up), then down in column groups. Each group's combine and its
-  // reduce-scatter by rows (fp32 sums in rank order, rounded to bf16) run as one kernel on the comm
-  // stream under the next group's down; for chunks whose combine runs inside the down kernel
-  // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
   if (pr) prof_rec(p, Prefill::kPrMoeUp, st);
   dsk::MoePCfg mc;
-  mc.phases = 1 | 2 | 4;
+  mc.phases = dp_sh ? (1 | 4) : (1 | 2 | 4);
   dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
   if (ablit_ver == 2 && host_s_shexp[L] != 0.f) {
     __nv_bfloat16* shout = dsk::moe_prefill_shout(p.moe_ws, M, kExperts);
@@ -716,16 +774,31 @@ void Model::Impl::ffn_p(int L, int M) {
                        nullptr, nullptr, M, kMaxUnits, cur_all_var, st);
   }
   if (pr) prof_rec(p, Prefill::kPrMoeDownRs, st);
-  const bool fuses = dsk::moe_prefill_fuses(M);
-  for (int c = 0; c < kColGroups; ++c) {
-    mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
-    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
-    cs_after(p, st, c);
-    if (fuses)
-      comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
-                                    pf_rsb()[2]);
-    else
-      dsk::moe_combine_rs(ch, p.moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.sub, kDim, p.cs, pf_rsb()[1]);
+  if (!fuses && p.moe_at > 0) {
+    const int ng = p.moe_at, scols = kDim / ng;
+    const size_t strip_bytes = (size_t)4 * Q * scols * (p.moe_at_bf16 ? 2 : 4);
+    for (int c = 0; c < ng; ++c) {
+      if (c >= 2) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[c & 1], 0));
+      void* sbuf = p.ymoe_strip[c & 1];
+      CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
+      dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st);
+      cs_after(p, st, c);
+      dsk::moe_strip_rs(ch, p.moe_ws, sbuf, p.moe_at_bf16, !dp_sh, dp_sh ? p.sh_sub : nullptr, M, kExperts, Q,
+                        c * scols, scols, p.sub, kDim, p.moe_bf16rs, p.cs, pf_rsb()[1]);
+      CUDA_CHECK(cudaEventRecord(p.ev_rs_done[c & 1], p.cs));
+    }
+  } else {
+    for (int c = 0; c < kColGroups; ++c) {
+      mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
+      dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+      cs_after(p, st, c);
+      if (fuses)
+        comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
+                                      pf_rsb()[2]);
+      else
+        dsk::moe_combine_rs(ch, p.moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.sub, kDim, p.cs, pf_rsb()[1],
+                            dp_sh ? p.sh_sub : nullptr, p.moe_bf16rs);
+    }
   }
   rs_join(p, st);
   if (pr) prof_rec(p, Prefill::kPrFfnBnd, st);
