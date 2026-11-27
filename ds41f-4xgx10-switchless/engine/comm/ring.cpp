@@ -388,7 +388,8 @@ struct Ring::Impl {
   Link to_next[kDomains], to_prev[kDomains];
   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
   bool direct = false;
-  bool merge = false;  // direct mode: a small contribution goes to a neighbour as one write and one flag pair
+  bool merge = false;
+  bool ring_opp = false;  // DSGB10_RING_DIRECT=3: opposite rank via per-domain hairpinned ring transit  // direct mode: a small contribution goes to a neighbour as one write and one flag pair
   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
   // statistics (Options::stats_s): proxy thread only
   int stats_s = 0;
@@ -454,6 +455,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     const int v = o.direct >= 0 ? o.direct : (e ? atoi(e) : 0);
     I.direct = v != 0;
     I.merge = v >= 2;
+    I.ring_opp = v >= 3;
     const char* b = std::getenv("DSGB10_RING_RSBAL");
     I.rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
     const char* cs = std::getenv("DSGB10_COMM_STATS");
@@ -485,16 +487,23 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
                 I.region.ptr, I.region.size, rd());
       open_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
                 I.region.ptr, I.region.size, rd());
-      // The opposite rank is reached through the next-facing device: in a switched fleet every peer is on it.
-      if (I.direct)
-        open_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
+      // Opposite rank: switched fleets use next_dev[d]; hairpinned switchless rings (DSGB10_RING_DIRECT=3)
+      // pair opposite ranks across the same transit neighbor per domain: (rank>=2)^(d==1) selects prev_dev[d].
+      if (I.direct) {
+        const bool op = I.ring_opp && ((I.rank >= 2) ^ (d == 1));
+        open_link(I.to_opp[d], (op ? F.prev_dev[d] : F.next_dev[d]).c_str(), F.gid_index,
+                  op ? me.prev_ip[d] : me.next_ip[d], key + (op ? "PREV_IP" : "NEXT_IP") + dd, F.file,
                   I.region.ptr, I.region.size, rd());
+      }
     }
     I.bootstrap();
     for (int d = 0; d < kDomains; d++) {
       connect_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index);
       connect_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index);
-      if (I.direct) connect_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index);
+      if (I.direct) {
+        const bool op = I.ring_opp && ((I.rank >= 2) ^ (d == 1));
+        connect_link(I.to_opp[d], (op ? F.prev_dev[d] : F.next_dev[d]).c_str(), F.gid_index);
+      }
     }
   }
   CUDA_CHECK(cudaMalloc(&I.d_seq, 2 * sizeof(unsigned long long)));
@@ -540,7 +549,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     std::fprintf(stderr, "comm: rank %d (%s) up, region %zu bytes, cap %zu, mtu %d%s\n", I.rank,
                  I.F ? I.F->rank[I.rank].name.c_str() : "loop", I.region.size, I.L.cap,
                  128 << I.to_next[0].mtu,
-                 I.direct ? (I.merge ? ", direct to the opposite rank (no relays), merged small writes" : ", direct to the opposite rank (no relays)") : "");
+                 I.direct ? (I.ring_opp ? ", direct to the opposite rank (ring hairpin, no relays), merged small writes" : (I.merge ? ", direct to the opposite rank (no relays), merged small writes" : ", direct to the opposite rank (no relays)")) : "");
   if (I.rs_bal || I.stats_s)
     std::fprintf(stderr, "comm: rank %d reduce-scatter domain balance %d%s, stats every %d s\n", I.rank, I.rs_bal,
                  I.direct ? "" : " (ignored: not direct)", I.stats_s);
