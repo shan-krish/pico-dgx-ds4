@@ -53,6 +53,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   {
     const char* dp_e = std::getenv("DSGB10_PF_DP");
     p.dp_attn = dp_e && std::atoi(dp_e) != 0;
+    const char* a32_e = std::getenv("DSGB10_PF_ATTN32");
+    p.dp_attn32 = a32_e && std::atoi(a32_e) != 0;
     const char* sh_e = std::getenv("DSGB10_PF_SH");
     p.dp_sh = sh_e && std::atoi(sh_e) != 0;
     const char* at_e = std::getenv("DSGB10_PF_MOE_AT");
@@ -593,7 +595,12 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     const int kmax = L < 2 ? 0 : kIdxTopk;
     const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
     const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
-    if (n > 0) dsk::sparse_attn_dp_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+    if (n > 0) {
+      if (p.dp_attn32)
+        dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+      else
+        dsk::sparse_attn_dp_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+    }
     ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
     for (const auto& sn : snaps) {
       const size_t off = (size_t)(sn.first - kSnapRows - base);
@@ -749,7 +756,7 @@ void Model::Impl::ffn_p(int L, int M) {
   if (dp_sh) {
     // Overlap replicated shared expert on own n rows with the FFN input all-gather on comm stream
     cs_after(p, st, 0);
-    comm::allgather_multi(ch, ag, 4, p.cs, 16);
+    comm::allgather_multi(ch, ag, 4, p.cs, pf_rsb()[3]);
     if (n > 0) {
       dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
                              g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);

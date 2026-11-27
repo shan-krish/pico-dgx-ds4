@@ -1648,25 +1648,40 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
   auto copy = [&](size_t i, uint64_t s) {
     const uint32_t pl = len(i) / 16;
     uint4* sb = (uint4*)comm::send_buf(ch, s);
-    for (uint32_t j = t0; j < pl; j += stride) {
-      const size_t e = (i * piece + (size_t)j * 16) / kElemB;
-      const int r = (int)(e / a.cols), lc = (int)(e % a.cols), col = a.c0 + lc;
-#pragma unroll 1
-      for (int k = 0; k < 4; ++k) {
+    if constexpr (kBf16Strip && kBf16Wire) {
+      if (!a.shout) {
+        // Pure contiguous streaming copy: quarter k of y_strip [M][cols] is contiguous in memory!
+        const size_t q_u4 = (size_t)a.rq * (a.cols / 8);
+        const size_t p_u4 = i * (piece / 16);
+        const size_t max_u4 = (size_t)a.M * (a.cols / 8);
+        const uint4* ys = reinterpret_cast<const uint4*>(a.y_strip);
+        for (int k = 0; k < 4; ++k) {
+          const size_t base = (size_t)k * q_u4 + p_u4;
+          uint4* dst = sb + (size_t)k * pl;
+          for (uint32_t j = t0; j < pl; j += stride) {
+            const size_t idx = base + j;
+            dst[j] = idx < max_u4 ? __ldcs(ys + idx) : make_uint4(0, 0, 0, 0);
+          }
+        }
+        return;
+      }
+    }
+    for (int k = 0; k < 4; ++k) {
+      uint4* dst = sb + (size_t)k * pl;
+      for (uint32_t j = t0; j < pl; j += stride) {
+        const size_t e = (i * piece + (size_t)j * 16) / kElemB;
+        const int r = (int)(e / a.cols), lc = (int)(e % a.cols), col = a.c0 + lc;
         const int m = k * a.rq + r;
         uint4 outv = make_uint4(0, 0, 0, 0);
         if (m < a.M) {
           if constexpr (kBf16Strip && kBf16Wire) {
-            // Fast path: 16B streaming load of 8 bf16 straight from L2 strip into send_buf!
             outv = __ldcs(reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(a.y_strip) +
                                                          (size_t)m * a.cols + lc));
-            if (a.shout) {
-              const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
-              outv = make_uint4(pack_bf16x2(bf16_lo(outv.x) + bf16_lo(sv.x), bf16_hi(outv.x) + bf16_hi(sv.x)),
-                                pack_bf16x2(bf16_lo(outv.y) + bf16_lo(sv.y), bf16_hi(outv.y) + bf16_hi(sv.y)),
-                                pack_bf16x2(bf16_lo(outv.z) + bf16_lo(sv.z), bf16_hi(outv.z) + bf16_hi(sv.z)),
-                                pack_bf16x2(bf16_lo(outv.w) + bf16_lo(sv.w), bf16_hi(outv.w) + bf16_hi(sv.w)));
-            }
+            const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+            outv = make_uint4(pack_bf16x2(bf16_lo(outv.x) + bf16_lo(sv.x), bf16_hi(outv.x) + bf16_hi(sv.x)),
+                              pack_bf16x2(bf16_lo(outv.y) + bf16_lo(sv.y), bf16_hi(outv.y) + bf16_hi(sv.y)),
+                              pack_bf16x2(bf16_lo(outv.z) + bf16_lo(sv.z), bf16_hi(outv.z) + bf16_hi(sv.z)),
+                              pack_bf16x2(bf16_lo(outv.w) + bf16_lo(sv.w), bf16_hi(outv.w) + bf16_hi(sv.w)));
           } else if constexpr (kBf16Strip && !kBf16Wire) {
             const uint2 v = __ldcs(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(a.y_strip) +
                                                                   (size_t)m * a.cols + lc));
@@ -1703,7 +1718,7 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
                               pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
           }
         }
-        sb[(size_t)k * pl + j] = outv;
+        dst[j] = outv;
       }
     }
   };
