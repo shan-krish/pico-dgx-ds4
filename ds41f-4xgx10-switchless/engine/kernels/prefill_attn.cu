@@ -109,9 +109,10 @@ __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, 
     }
   }
 }
-// row r's q, and its RoPE table row (pos p) into table slot `slot`
-__device__ __forceinline__ void issue_q(const PArgs& a, uint8_t* sm, int r, int p, int slot) {
-  const uint8_t* src = reinterpret_cast<const uint8_t*>(a.q + (size_t)r * kHeads * kHead);
+// row r's q (head-group hg of NG), and its RoPE table row (pos p) into table slot `slot`
+template <int NG>
+__device__ __forceinline__ void issue_q(const PArgs& a, uint8_t* sm, int r, int hg, int p, int slot) {
+  const uint8_t* src = reinterpret_cast<const uint8_t*>(a.q + ((size_t)r * NG + hg) * kHeads * kHead);
   for (int i = threadIdx.x; i < kHeads * 64; i += kThreads)
     pa::cp16(sm + kOffQ + (i >> 6) * 1024 + qswz(i >> 6, i & 63) * 16, src + i * 16, true);
   if (threadIdx.x < kRope / 4)
@@ -266,6 +267,7 @@ __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const
   return pack_bf16(x0, x1);
 }
 
+template <int NG>
 __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, kg = w >> 1, dg = w & 1, g = lane >> 2, t = lane & 3;
@@ -273,14 +275,16 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   float* red_m = reinterpret_cast<float*>(sm + kOffRed);
   float* red_l = red_m + 4 * kHeads;
   uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffP);
-  const int G = gridDim.x;
-  const int nrows = a.rows > (int)blockIdx.x ? (a.rows - 1 - (int)blockIdx.x) / G + 1 : 0;
+  const int hg = NG == 1 ? 0 : (gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % NG));
+  const int bx = NG == 1 ? (int)blockIdx.x : (gridDim.y > 1 ? (int)blockIdx.y : (int)(blockIdx.x / NG));
+  const int G  = NG == 1 ? (int)gridDim.x  : (gridDim.y > 1 ? (int)gridDim.y  : (int)(gridDim.x / NG));
+  const int nrows = a.rows > bx ? (a.rows - 1 - bx) / G + 1 : 0;
   const int nitems = nrows * a.nb;
   if (nitems == 0) return;
   // positions of this row and the next (read a row ahead: the window loads and the q / table prefetch
   // need them before their row starts)
-  int p_cur = __ldg(a.pos + blockIdx.x), p_nxt = (int)blockIdx.x + G < a.rows ? __ldg(a.pos + blockIdx.x + G) : 0;
-  issue_q(a, sm, blockIdx.x, p_cur, 0);
+  int p_cur = __ldg(a.pos + bx), p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
+  issue_q<NG>(a, sm, bx, hg, p_cur, 0);
   issue_block(a, sm, p_cur, 0, 0);
   pa::cp_commit();
 
@@ -288,7 +292,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   float o[8][4];
   float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;  // heads g, g+8 (every warp keeps the same copy)
   for (int it = 0; it < nitems; ++it) {
-    const int ri = it / a.nb, b = it - ri * a.nb, r = blockIdx.x + ri * G, st = it & 1;
+    const int ri = it / a.nb, b = it - ri * a.nb, r = bx + ri * G, st = it & 1;
     const float2* tb = reinterpret_cast<const float2*>(sm + kOffTab + (ri & 1) * kRope * 4);
     if (b == 0 && ri > 0) {
       p_cur = p_nxt;
@@ -307,7 +311,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     // block 1 the next row's q (this row's was read at block 0)
     if (it + 1 < nitems) issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1);
     if (b == 0 && a.kmax > 0) issue_tk(a, sm, r);
-    if (b == 1 && r + G < a.rows) issue_q(a, sm, r + G, p_nxt, (ri + 1) & 1);
+    if (b == 1 && r + G < a.rows) issue_q<NG>(a, sm, r + G, hg, p_nxt, (ri + 1) & 1);
     pa::cp_commit();
 
     const uint8_t* cod = sm + kOffCode + st * kCodeB;
@@ -414,8 +418,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       pv_block<false>(cod, scl, ps, w, o);
 
     if (b == a.nb - 1) {  // finish the row: sink, normalise, bf16, inverse RoPE
-      const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(a.sink + g), m0)));
-      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + g + 8), m1)));
+      const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(a.sink + hg * kHeads + g), m0)));
+      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + hg * kHeads + g + 8), m1)));
       const int dbase = 64 * w + 16 * t;
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
@@ -427,7 +431,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
-        uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
+        uint4* dst = reinterpret_cast<uint4*>(a.out + (((size_t)r * NG + hg) * kHeads + g + 8 * hh) * kHead + dbase);
         dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
         dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
       }
@@ -444,7 +448,7 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
     CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
     return n;
   }();
   if (kmax % kBlk || kmax > kMaxK || (kmax > 0 && !topk) || win_lo < 0) die("sparse_attn_p: kmax %d", kmax);
@@ -463,7 +467,46 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
-  attn_p_kernel<<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
+  attn_p_kernel<1><<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
+                      cudaStream_t s, int win_lo) {
+  static const int nsm = [] {
+    int d, n;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    return n;
+  }();
+  static const int sched = [] {
+    const char* e = std::getenv("DSGB10_PF_DP_SCHED");
+    return e ? std::atoi(e) : 0;
+  }();
+  if (kmax % kBlk || kmax > kMaxK || (kmax > 0 && !topk) || win_lo < 0) die("sparse_attn_dp_p: kmax %d", kmax);
+  if (rows <= 0) return;
+  PArgs a{};
+  a.q = q_pre;
+  a.pos = pos;
+  a.rows = rows;
+  a.table = table;
+  a.win = win;
+  a.ckv = ckv;
+  a.topk = topk;
+  a.kmax = kmax;
+  a.nb = 2 + kmax / kBlk;
+  a.win_lo = win_lo;
+  a.sink = sink;
+  a.scale = (float)std::pow(512.0, -0.5);
+  a.out = out;
+  if (sched == 1 && rows > 1) {
+    attn_p_kernel<4><<<dim3(4, rows), kThreads, kSmem, s>>>(a);
+  } else {
+    const int rg = std::min(rows, std::max(1, nsm / 4));
+    attn_p_kernel<4><<<rg * 4, kThreads, kSmem, s>>>(a);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

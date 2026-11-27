@@ -40,10 +40,23 @@ struct PLayer {
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
   uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
   uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // DP=4 encoder attention (DSGB10_PF_DP=1, layers 0..19): replicated 64-head weights
+  uint8_t *wqb = nullptr, *sqb = nullptr;         // wq_b [32768][1280] (L1), scales
+  uint8_t *woa = nullptr, *soa = nullptr;         // wo_a [8192][4096] (L1), scales
+  uint8_t *wob_all = nullptr, *sob_all = nullptr; // wo_b [5120][8192] (L1, K-interleaved), scales
+  float* sink = nullptr;                          // [64]
 };
 
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
+  bool dp_attn = false;      // DSGB10_PF_DP=1: row-sharded 64-head attention on encoder layers 0..19
+  bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
+  enum ProfStage {
+    kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,
+    kPrRouter, kPrAgFfn, kPrMoeUp, kPrMoeDownRs, kPrFfnBnd, kPrCount
+  };
+  double prof_ms[kPrCount]{};
+  cudaEvent_t ev_pr[kPrCount + 1]{};
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
   // this rank's rows (row 0 = the chunk's row r0)

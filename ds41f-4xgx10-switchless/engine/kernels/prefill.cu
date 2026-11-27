@@ -204,6 +204,7 @@ struct GemmArgs {
   int tile0[kMaxSegs + 1];  // first n-tile of each segment
   uint8_t *hq, *hs;         // SwiGLU out: e4m3 [M][n_inter], ue8m0 [M][n_inter / 32]
   int n_inter;
+  bool swap_xy = false;     // true: m-tiles along x, n-tiles along y (keeps W + A in L2 when N > M)
 };
 
 template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
@@ -217,8 +218,9 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
-  // n-tiles along x: the CTAs that read the same activation rows run together
-  const int m0 = blockIdx.y * BM, nt = blockIdx.x;
+  // swap_xy: m-tiles along x when N > M so each N-tile's weights stay hot in L2 across all M rows
+  const int m0 = (a.swap_xy ? blockIdx.x : blockIdx.y) * BM;
+  const int nt = a.swap_xy ? blockIdx.y : blockIdx.x;
   int si = 0;
   if (EPI == kEpiBf16)
     while (si + 1 < a.nseg && nt >= a.tile0[si + 1]) ++si;
@@ -378,12 +380,19 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
 }
 
 template <int BM, int BN, int WM, int WN, int STAGES, int EPI>
-void launch_gemm_fp8(const GemmArgs& a, int ntiles, cudaStream_t st) {
+void launch_gemm_fp8(const GemmArgs& a_in, int ntiles, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
   const size_t smem = std::max<size_t>((size_t)STAGES * (BM + BN) * 64, (size_t)BM * (BN + 8) * 2);
   static bool attr = false;
   if (!attr) set_smem(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, smem), attr = true;
-  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, dim3(ntiles, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true, a);
+  GemmArgs a = a_in;
+  const int mtiles = (a.M + BM - 1) / BM;
+  // When weight matrix exceeds half of L2 (e.g. DP wq_b 42 MB, wo_b 42 MB) and N > M, sweep M-tiles
+  // first so each N-tile's weights are read from DRAM once across all M rows instead of M/BM times.
+  const size_t w_bytes = (size_t)ntiles * BN * a.K;
+  a.swap_xy = (EPI == kEpiBf16) && (w_bytes > (12ull << 20)) && (ntiles * BN > a.M);
+  const dim3 grid = a.swap_xy ? dim3(mtiles, ntiles) : dim3(ntiles, mtiles);
+  launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, grid, dim3(NTH), smem, st, true, a);
 }
 
 // =============================================================================================
@@ -405,6 +414,7 @@ struct G16Args {
   const uint8_t* W1 = nullptr;
   float* yf1 = nullptr;
   bool rnd = false;
+  bool swap_xy = false;
 };
 
 template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
@@ -420,7 +430,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp % NWM, wn = warp / NWM;
   const int M = a.M, K = a.K, KT = K / 64;
-  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;  // n-tiles along x, as in k_gemm_fp8
+  const int m0 = (a.swap_xy ? blockIdx.x : blockIdx.y) * BM;
+  const int n0 = (a.swap_xy ? blockIdx.y : blockIdx.x) * BN;
   const int xoff = (n0 / a.group_rows) * K;
 
   const uint8_t* asrc[ACH];
@@ -604,15 +615,21 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
 }
 
 template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
-void launch_gemm16(const G16Args& a, cudaStream_t st) {
+void launch_gemm16(const G16Args& a_in, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
-  if (BN < 32 && a.q) die("launch_gemm16: act_quant needs 32 columns a tile (BN=%d)", BN);
+  if (BN < 32 && a_in.q) die("launch_gemm16: act_quant needs 32 columns a tile (BN=%d)", BN);
   const size_t smem =
       std::max<size_t>((size_t)STAGES * (BM * 128 + BN * (WIDEN ? 64 : 128)), (size_t)BM * (BN + 8) * 2);
   static bool attr = false;
   if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, smem), attr = true;
-  launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
-             a);
+  G16Args a = a_in;
+  const int mtiles = (a.M + BM - 1) / BM, ntiles = a.N / BN;
+  // For block-diagonal wo_a (group_rows < N) or large W > L2, sweeping M-tiles inner keeps each
+  // group's A slice + W slice resident in L2 (21 MB < 24 MB L2) instead of thrashing across groups.
+  const size_t w_bytes = (size_t)a.N * a.K * (WIDEN ? 1 : 2);
+  a.swap_xy = (w_bytes > (12ull << 20)) && (a.N > a.M);
+  const dim3 grid = a.swap_xy ? dim3(mtiles, ntiles) : dim3(ntiles, mtiles);
+  launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, grid, dim3(NTH), smem, st, true, a);
 }
 
 // Four bf16 partials summed in fp32 in order, rounded once (comm's sum8_bf16 and reduce16).
