@@ -538,8 +538,6 @@ void Model::Impl::ffn_p(int L, int M) {
   const int Q = p.rq, r0 = p.r0, n = p.n;
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
-    // image positions select with bias_vl (the reference's MoE gate)
-    const bool vl = p.vis && w.gate_bias_vl;
     dsk::router_topk(p.gl, w.gate_bias, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
                      kRouteScale, st);
     if (!img_span.empty() && w.gate_bias_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
@@ -662,7 +660,6 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     i += cnt;
   }
   ops::iota(p.pos, s, M, st);
-  p.vis = vis_mask(s, M);  // the replay's image positions route with bias_vl too
   for (int L = 20; L < kLayers; ++L) {
     NVTX_RANGE("rep L%02d", L);
     // here x holds this rank's replay rows' layer-L input (DSpark's hidden-state hook, a = s, M = 128)
