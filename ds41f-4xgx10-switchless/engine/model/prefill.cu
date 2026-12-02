@@ -27,8 +27,13 @@
 #include "model/prefill.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
 
 #include "kernels/prefill_attn.h"
+#include "dspark/dspark.h"
 #include "model/nvtx.h"
 #include "model/state.h"
 
@@ -38,6 +43,7 @@ using namespace detail;
 
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
+  dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
   size_t free0 = 0, free1 = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   pf = std::make_unique<Prefill>();
@@ -206,6 +212,70 @@ static void dump_routes(const Prefill& p, int L, int M, cudaStream_t st) {
 }
 #endif
 
+
+// ---- drafter2: feature dump for drafter self-distillation (DSGB10_FEAT_DUMP=<dir>; data collection only) ----
+static const std::string& feat_dir() {
+  static const std::string d = [] {
+    const char* e = std::getenv("DSGB10_FEAT_DUMP");
+    std::string v = e ? e : "";
+    if (v.rfind("~/", 0) == 0 && std::getenv("HOME")) v = std::string(std::getenv("HOME")) + v.substr(1);
+    return v;
+  }();
+  return d;
+}
+static int feat_rank() {
+  static const int r = std::getenv("DSGB10_FEAT_RANK") ? std::atoi(std::getenv("DSGB10_FEAT_RANK")) : 3;
+  return r;
+}
+constexpr int kFeatRow = dspark::kMainK + kDim;  // bf16 values per row: main_hidden, then the final collapse
+static uint16_t *g_feat = nullptr, *g_feat_all = nullptr;
+static int g_feat_rows = 0;
+static long g_feat_ctr = 0;
+static void feat_hidden(const Prefill& p, int L, cudaStream_t st) {
+  if (g_feat_rows < p.Q) {
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    if (g_feat) CUDA_CHECK(cudaFree(g_feat));
+    if (g_feat_all) CUDA_CHECK(cudaFree(g_feat_all));
+    g_feat = dalloc<uint16_t>((size_t)p.Q * kFeatRow);
+    g_feat_all = dalloc<uint16_t>((size_t)kRanks * p.Q * kFeatRow);
+    g_feat_rows = p.Q;
+  }
+  for (int r = 0; r < p.n; r += dspark::kMaxHidden) {
+    const int m = std::min(dspark::kMaxHidden, p.n - r);
+    // main_hidden writes columns [5120 * slot, +5120) of rows of stride kMainK; here rows of stride kFeatRow
+    dspark::main_hidden(U(p.x) + (size_t)r * kHcDim, m, L - 37, g_feat_all + (size_t)r * dspark::kMainK, false, st);
+    CUDA_CHECK(cudaMemcpy2DAsync(g_feat + (size_t)r * kFeatRow + (L - 37) * kDim, (size_t)kFeatRow * 2,
+                                 g_feat_all + (size_t)r * dspark::kMainK + (L - 37) * kDim, (size_t)dspark::kMainK * 2,
+                                 (size_t)kDim * 2, m, cudaMemcpyDeviceToDevice, st));
+  }
+}
+static void feat_write(const Prefill& p, const comm::DevChannel& ch, int a, int M, int rank, const int32_t* toks,
+                       cudaStream_t st) {
+  if (p.n > 0)
+    CUDA_CHECK(cudaMemcpy2DAsync(g_feat + dspark::kMainK, (size_t)kFeatRow * 2, p.yraw, (size_t)kDim * 2,
+                                 (size_t)kDim * 2, p.n, cudaMemcpyDeviceToDevice, st));
+  comm::allgather(ch, g_feat, g_feat_all, (size_t)p.Q * kFeatRow * 2, st);  // every rank, the same order
+  const long c = g_feat_ctr++;
+  if (rank != feat_rank()) return;
+  CUDA_CHECK(cudaStreamSynchronize(st));
+  char path[1024];
+  std::snprintf(path, sizeof path, "%s/c%07ld.a%d.bin", feat_dir().c_str(), c, a);
+  FILE* f = std::fopen(path, "wb");
+  if (!f) die("feat dump: cannot write %s", path);
+  const int32_t hdr[8] = {0x44465432, a, M, p.rq, 0, 0, 0, 0};
+  std::fwrite(hdr, 4, 8, f);
+  std::fwrite(toks, 4, M, f);
+  std::vector<uint16_t> h((size_t)p.rq * kFeatRow);
+  for (int r = 0; r < kRanks; ++r) {
+    const int n = std::max(0, std::min(p.rq, M - r * p.rq));
+    if (n == 0) continue;
+    CUDA_CHECK(cudaMemcpy(h.data(), g_feat_all + (size_t)r * p.Q * kFeatRow, (size_t)n * kFeatRow * 2,
+                          cudaMemcpyDeviceToHost));
+    std::fwrite(h.data(), 2, (size_t)n * kFeatRow, f);
+  }
+  std::fclose(f);
+}
+
 // ---- Engram ---------------------------------------------------------------------------------------
 
 void Model::Impl::prefill_engram(int a, int M, int set) {
@@ -256,7 +326,13 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   for (int r = 0; r < kRanks; ++r)
     ops::engram_partial(p.x, p.e_kv + (size_t)r * p.Q * kEngramN, w.e_w, r, n, p.e_part + (size_t)r * n * kEngramPartBytes,
                         st);
-  ops::engram_combine(p.x, p.e_part, n, p.x, st, p.vis ? vmask_d + p.r0 : nullptr);  // image rows pass through
+  if (!img_span.empty())  // vision: image rows pass through (gate * 0), as model.py's token_mask
+    img_runs(p.a_cur + p.r0, n, [&](size_t, int i0, int i1) {
+      for (int r = 0; r < kRanks; ++r)
+        CUDA_CHECK(cudaMemset2DAsync(p.e_part + ((size_t)r * n + i0) * kEngramPartBytes + 32, kEngramPartBytes, 0,
+                                     (size_t)kEngramSeg * 2, i1 - i0, st));
+    });
+  ops::engram_combine(p.x, p.e_part, n, p.x, st);
   (void)M;
 }
 
@@ -441,6 +517,20 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
 // ---- FFN ---------------------------------------------------------------------------------------------
 
 // On entry y / yq / ys hold this rank's rows' normed input and f_post / f_comb their mixes.
+// DSGB10_PF_RSB=CB[,RB[,AB]] (unset: kCombRsBlocks, kRsBlocks, kRsBlocks)
+static const int* pf_rsb() {
+  static int b[4] = {0, kCombRsBlocks, kRsBlocks, kRsBlocks};
+  if (!b[0]) {
+    if (const char* e = std::getenv("DSGB10_PF_RSB")) {
+      std::sscanf(e, "%d,%d,%d", &b[1], &b[2], &b[3]);
+      for (int i = 1; i < 4; ++i) b[i] = b[i] < 1 ? 1 : b[i] > 48 ? 48 : b[i];
+      std::fprintf(stderr, "pf: combine-rs blocks %d, reduce-scatter blocks %d, all-to-all blocks %d\n", b[1], b[2], b[3]);
+    }
+    b[0] = 1;
+  }
+  return b;
+}
+
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
@@ -451,7 +541,12 @@ void Model::Impl::ffn_p(int L, int M) {
     // image positions select with bias_vl (the reference's MoE gate)
     const bool vl = p.vis && w.gate_bias_vl;
     dsk::router_topk(p.gl, w.gate_bias, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
-                     kRouteScale, st, vl ? w.gate_bias_vl : nullptr, vl ? vmask_d + r0 : nullptr);
+                     kRouteScale, st);
+    if (!img_span.empty() && w.gate_bias_vl)  // vision: image-span rows route with the VL bias (model.py Gate)
+      img_runs(p.a_cur + r0, n, [&](size_t, int i0, int i1) {
+        dsk::router_topk(p.gl + (size_t)i0 * kExperts, w.gate_bias_vl, i1 - i0, kExperts,
+                         p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
+      });
   }
   // every row's act_quant and routes for the MoE
   const comm::AgSeg ag[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
@@ -476,9 +571,9 @@ void Model::Impl::ffn_p(int L, int M) {
     cs_after(p, st, c);
     if (fuses)
       comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
-                                    kRsBlocks);
+                                    pf_rsb()[2]);
     else
-      dsk::moe_combine_rs(ch, p.moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.sub, kDim, p.cs, kCombRsBlocks);
+      dsk::moe_combine_rs(ch, p.moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.sub, kDim, p.cs, pf_rsb()[1]);
   }
   rs_join(p, st);
   if (n == 0) return;
@@ -557,6 +652,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
   for (int q = s; q < P; ++q)
     if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  p.a_cur = s;
   comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
   for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank
     const int slot = (s + p.r0 + i) % kReplay, src = p.ced_src[slot];
@@ -582,6 +678,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
                               bool ced) {
   NVTX_RANGE("chunk a=%d M=%d%s%s", a, M, ced ? " ced" : "", sp ? " sample" : "");
   if (!bound) die("model: prefill before bind");
+  dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
   prefill_alloc();
   Prefill& p = *pf;
   if (M < 1 || M > p.cap || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
@@ -589,6 +686,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
   if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
+  dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
   // this chunk's Engram lookups, unless prefill_lookup() started them
   int set = -1;
   for (int k = 0; k < 2; ++k)
@@ -610,11 +708,18 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
   std::memcpy(p.tok_h, hist.data() + a, (size_t)M * 4);
-  p.vis = vis_rows(a, M, p.tok_h);  // image spans: their ids become <｜deepseek_image｜>, their rows the tower's
+  p.a_cur = a;
+  if (!img_span.empty())  // vision: the spans' ids are -1 in the history (Engram); embed a real id, then the rows
+    for (int i = 0; i < M; ++i)
+      if (p.tok_h[i] < 0) p.tok_h[i] = 129264;
   CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
   ops::iota(p.pos, a, M, st);
   if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
-  if (p.vis && p.n > 0) vis_embed(p.r0, p.n, p.x);
+  if (!img_span.empty() && p.n > 0)
+    img_runs(a + p.r0, p.n, [&](size_t k, int i0, int i1) {
+      const size_t row = img_row0[k] + (size_t)(a + p.r0 + i0 - img_span[k].first);
+      ops::inject_rows(reinterpret_cast<const bf16*>(img_rows) + row * kDim, i1 - i0, p.x + (size_t)i0 * kHcDim, st);
+    });
   if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
   p.ced_end = ced ? a + M : -1;
 #ifdef DSGB10_NVTX
@@ -630,12 +735,14 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (fresh && p.n > 0)
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
     if (spec) spec_prefill_hidden(L, a, M, snap_pos);  // DSpark: main_hidden of the rows its windows take
+    if (!ced && L >= 37 && !feat_dir().empty()) feat_hidden(p, L, st);  // drafter2: feature dump
     attention_p(L, a, M, snaps);
     if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
     ffn_p(L, M);
   }
   p.e_pos0[set] = -1;  // used
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
+  if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + a, st);  // drafter2: feature dump
   if (ced) {
     ced_project(M);
     ced_keep(a, M);
@@ -656,7 +763,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     const bf16* last = reinterpret_cast<const bf16*>(p.gath) + (size_t)((Mh - 1) / p.rq) * kDim;
     n = n_steps;
     if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
-    const int32_t t = image_id(hist[a + M - 1]) ? kImageTokenId : hist[a + M - 1];
+    const int32_t t = hist[a + M - 1] < 0 ? 129264 : hist[a + M - 1];  // vision: -1 marks an image position
     next_in(n, 1, a + M - 1, &t, *sp);
     ops::step_in(in_h, in_ctr, fb, in_d, st);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);

@@ -1,0 +1,4 @@
+20:     else if (s == "--vision") a.vision = val();  // the vision tower (vision/vision.h): prompts may hold images
+    else if (s == "--draft-weights") a.draft_weights = val();
+21:   if (!a.vision.empty()) file(a.vision);
+  if (!a.draft_weights.empty()) file(a.draft_weights);

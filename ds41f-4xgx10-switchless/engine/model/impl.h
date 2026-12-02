@@ -61,7 +61,7 @@ struct LayerW {
   // FFN
   uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
   const float* gate_bias = nullptr;
-  const float* gate_bias_vl = nullptr;  // image positions' selection bias (the reference's bias_vl)
+  const float* gate_bias_vl = nullptr;  // vision: image-span rows' selection bias (nullptr: the file lacks it)
   dsk::MoeWeights moe{};
   // mHC: the full projections [24][20480] (all-gathered at bind), base [24], scale [3]
   float* hc_fn[2] = {};
@@ -109,6 +109,11 @@ struct Prefill;  // prefill.cu's buffers
 struct Store;    // state.cu's sessions
 struct Spec;     // spec.cu's draft module and spec steps
 
+// copy drafts: DSGB10_EXACT_SOLO (model.cu): the wide buckets with an exact body for one-entry steps; g_xbody: such a body
+// is being captured
+int exact_solo();
+extern bool g_xbody;
+extern bool g_ctail;  // copy drafts: a graph with the copy tail is being captured (its wide bodies save the carries)
 }  // namespace detail
 
 struct Model::Impl {
@@ -174,6 +179,9 @@ struct Model::Impl {
   int pos_group = 1;         // its runs of consecutive rows
   int route_shift = 0;       // Model::set_route_shift (bench)
   int route_group = 1;       // its rows per rotation
+  // DSGB10_GATE_SEP=MODE[,LO,HI]: in steps of LO..HI rows (default 2..4) the MoE's first kernel does not
+  // start under the router gate's GEMV: MODE 1 launches a no-op kernel between them. 0 / unset: today's launches.
+  int gate_sep = 0, gate_sep_lo = 2, gate_sep_hi = 4;
   uint64_t n_done = 0;       // known finished
   uint64_t last_n = 0;       // the last step waited for
   cudaEvent_t ev_beg[ops::kOutSlots], ev_end[ops::kOutSlots];
@@ -198,6 +206,20 @@ struct Model::Impl {
   std::vector<int32_t> hists[kMaxUnits];  // the other slots' by unit (use_slot swaps them in and out)
   std::vector<int32_t>& hist_of(int u) { return u == cur_unit ? hist : hists[u]; }
   std::vector<uint32_t> ids;  // [R][2][24]
+  // vision (docs/vision.md, set_images): the spans of the prefill in progress and their rows (pinned,
+  // mapped: the inject kernel reads them in place); empty for every text request
+  std::vector<std::pair<int, int>> img_span;
+  std::vector<size_t> img_row0;  // span i's first row in img_rows
+  uint16_t* img_rows = nullptr;
+  size_t img_cap = 0;  // rows img_rows holds
+  // this rank's rows [i0, i1) of the current chunk (absolute first position a) inside span k, clipped to [0, n)
+  template <class F>
+  void img_runs(int a, int n, F&& f) const {
+    for (size_t k = 0; k < img_span.size(); ++k) {
+      const int i0 = std::max(0, img_span[k].first - a), i1 = std::min(n, img_span[k].second - a);
+      if (i0 < i1) f(k, i0, i1);
+    }
+  }
   uint8_t* e_send[2];         // pinned: this rank's packed records per Engram layer
   uint32_t* e_off[2];         // pinned: [R][24] offsets into the gathered segments
   uint64_t* e_done;           // pinned: the store's completion flags [2]
@@ -251,6 +273,24 @@ struct Model::Impl {
   std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
+  void spec_copy_save(int k, int R, cudaStream_t s);  // copy drafts: a wide spec body keeps kv source k's projections
+  // stack4, the certified head (DSGB10_CERT=1; one-session spec steps whose rows are all greedy without top logprobs):
+  // a coarse read of every vocabulary row (the drafter's FP8 copy of the head) with a rigorous bound per row, one
+  // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The
+  // sampler then finds the token the full head gives (cert_head, model.cu).
+  struct Cert {
+    bool on = false, check = false;
+    int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
+    float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
+    const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
+    float *B = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
+    comm::ArgMax *cand = nullptr, *gcand = nullptr;
+    uint8_t* mask = nullptr;
+    uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
+  } cert;
+  bool cert_cap = false;  // capturing a certified body
+  void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
+  void cert_head(int R);
 
   Impl(int r, const Options& op);
   ~Impl();
@@ -371,7 +411,7 @@ struct Model::Impl {
   void state_snap_spec(int h, int pos);  // the draft module's windows at positions [pos - 128, pos)
 
   // ---- DSpark (spec.cu) -----------------------------------------------------------------------
-  void bind_spec(dsw::WeightFile& wf);
+  void bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft = nullptr);
   void spec_head_coded();  // code_head: the draft module's bf16 head GEMV on the coded head
   void spec_use_slot(int s);  // the draft module's eager paths act on slot s's windows
   void spec_hidden(int L, int R);  // main_hidden of the step's rows at the input of layer L
@@ -386,7 +426,7 @@ struct Model::Impl {
   uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c);
   uint64_t launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound);
   // B3 (docs/batching.md): the batch spec step, drafts across sessions
-  cudaGraphExec_t spec_batch_graph(int ctx);
+  cudaGraphExec_t spec_batch_graph(int ctx, bool cg = false);  // cg: the copy graph (copy drafts)
   void spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b);
   int spec_batch_check(const SpecBatch& b, bool given);
   uint64_t launch_spec_batch(const SpecBatch& b);

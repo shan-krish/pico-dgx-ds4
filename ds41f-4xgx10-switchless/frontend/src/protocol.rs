@@ -6,8 +6,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const VERSION: u32 = 1;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
-/// Larger frames are a protocol error (a 1M-token prompt is 4 MB).
-pub const MAX_FRAME: usize = 64 << 20;
+/// Up to 100 image spans, plus room for a 1M-token prompt and framing.
+pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
+
+/// A SUBMIT's fields before stop_ids[] (docs/protocol.md).
+const SUBMIT_FIXED: usize = 72;
 
 pub const T_HELLO: u16 = 0x01;
 pub const T_SUBMIT: u16 = 0x02;
@@ -22,8 +25,12 @@ pub const FLAG_KEEP: u32 = 2;
 pub const FLAG_LOGPROBS: u32 = 4;
 /// This request's session is served by the abliterated variant (engine: Options::ablit).
 pub const FLAG_ABLIT: u32 = 8;
-/// The prompt is followed by uint32 n_images and each image's ImageHeader and pixels (docs/vision.md).
+/// vision: the image part (vision::payload) follows prompt[]
 pub const FLAG_IMAGES: u32 = 16;
+/// copy drafts: the client's `prediction` as token ids after prompt[], their count in the header's
+/// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
+/// it, and only with `--prediction`.
+pub const FLAG_PREDICTION: u32 = 32;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -76,8 +83,34 @@ pub struct Submit {
     pub prefix_hint: u32,
     pub stop_ids: Vec<u32>,
     pub prompt: Vec<u32>,
-    /// with FLAG_IMAGES
-    pub images: Vec<SubmitImage>,
+    /// vision: the image part after prompt[] (with FLAG_IMAGES); None for text
+    pub images: Option<Vec<u8>>,
+    /// copy drafts: the prediction's token ids (with FLAG_PREDICTION); empty for none
+    pub prediction: Vec<u32>,
+}
+
+impl Submit {
+    /// The image part's spans, (start, rows, hash) each, checked against the prompt: every span lies
+    /// within it, on image placeholders, in order and without overlap. Empty for a text request.
+    pub fn image_spans(&self) -> Result<Vec<(u32, u32, u64)>, String> {
+        let Some(part) = &self.images else { return Ok(Vec::new()) };
+        let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
+        let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
+        let mut spans = Vec::with_capacity(n);
+        let mut end = 0usize;
+        for t in table.chunks_exact(16) {
+            let start = u32::from_le_bytes(t[..4].try_into().unwrap());
+            let rows = u32::from_le_bytes(t[4..8].try_into().unwrap());
+            let hash = u64::from_le_bytes(t[8..].try_into().unwrap());
+            let (a, b) = (start as usize, start as usize + rows as usize);
+            if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
+                return Err(format!("image span {start}+{rows} is not on image placeholders of the prompt"));
+            }
+            end = b;
+            spans.push((start, rows, hash));
+        }
+        Ok(spans)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,17 +205,19 @@ impl Frame {
             }
             Frame::Submit(s) => {
                 let mut w = W::new(T_SUBMIT);
+                // the whole frame at once: growing by doubling would hold up to twice an image part
+                let npred = if s.flags & FLAG_PREDICTION != 0 { s.prediction.len() as u32 } else { 0 };
+                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + s.images.as_ref().map_or(0, Vec::len));
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
-                w.u32(s.stop_ids.len() as u32).u32(s.prompt.len() as u32).u32(0);
+                w.u32(s.stop_ids.len() as u32).u32(s.prompt.len() as u32).u32(npred);
                 w.u32s(&s.stop_ids).u32s(&s.prompt);
-                if s.flags & FLAG_IMAGES != 0 {
-                    w.u32(s.images.len() as u32);
-                    for im in &s.images {
-                        w.u32(im.pos).u32(im.n_vit_h).u32(im.n_vit_w).u32(im.n_llm_h).u32(im.n_llm_w).u32(0);
-                        w.0.extend_from_slice(&im.pixels);
-                    }
+                if npred > 0 {
+                    w.u32s(&s.prediction);
+                }
+                if let Some(img) = &s.images {
+                    w.0.extend_from_slice(img);
                 }
                 w.finish()
             }
@@ -253,23 +288,33 @@ impl Frame {
                 let prefix_hint = r.u32()?;
                 let n_stop = r.u32()? as usize;
                 let n_prompt = r.u32()? as usize;
-                r.u32()?;
+                let n_pred = r.u32()? as usize;
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
-                let mut images = Vec::new();
-                if flags & FLAG_IMAGES != 0 {
-                    let n = r.u32()?;
-                    for _ in 0..n {
-                        let (pos, n_vit_h, n_vit_w, n_llm_h, n_llm_w) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-                        r.u32()?;
-                        let nb = n_vit_h as usize * 14 * n_vit_w as usize * 14 * 3;
-                        let mut pixels = Vec::with_capacity(nb);
-                        for _ in 0..nb / 4 {
-                            pixels.extend_from_slice(&r.u32()?.to_le_bytes());
-                        }
-                        images.push(SubmitImage { pos, n_vit_h, n_vit_w, n_llm_h, n_llm_w, pixels });
+                let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
+                // vision: the image part, taken only when it is laid out as rank 0 requires it
+                // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
+                let images = if flags & FLAG_IMAGES != 0 {
+                    let part = &r.p[r.i..];
+                    let n = r.u32()? as usize;
+                    if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
+                        return Err(format!("SUBMIT with {n} images"));
                     }
-                }
+                    let mut rows = 0usize;
+                    for _ in 0..n {
+                        r.u32()?; // start
+                        let span = r.u32()? as usize;
+                        r.u64()?; // hash
+                        if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
+                            return Err(format!("SUBMIT with an image span of {span} rows"));
+                        }
+                        rows += span;
+                    }
+                    r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
+                    Some(part[..part.len() - (r.p.len() - r.i)].to_vec())
+                } else {
+                    None
+                };
                 Frame::Submit(Submit {
                     req_id,
                     session_id,
@@ -285,6 +330,7 @@ impl Frame {
                     stop_ids,
                     prompt,
                     images,
+                    prediction,
                 })
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
@@ -388,6 +434,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_submit_with_images_is_one_allocation() {
+        let img = vec![7u8; 4 + 16 + 3 * crate::vision::IMAGE_DIM * 2];
+        let s = Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 8,
+            flags: FLAG_IMAGES,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1, 2],
+            prompt: vec![5; 1000],
+            images: Some(img.clone()),
+            prediction: Vec::new(),
+        };
+        let b = Frame::Submit(s).encode();
+        let want = 8 + SUBMIT_FIXED + 4 * 2 + 4 * 1000 + img.len();
+        assert_eq!((b.len(), b.capacity()), (want, want), "sized once, not grown by doubling");
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()) as usize, want - 8);
+        assert!(b[want - img.len()..] == img[..], "the image part follows prompt[] unchanged");
+    }
+
+    /// The mock engine takes a SUBMIT's image part under the checks rank 0 applies (serve.cpp).
+    #[test]
+    fn image_part_roundtrip_and_checks() {
+        use crate::vision::{Encoded, IMAGE_DIM, IMAGE_TOKEN_ID};
+        let rows = vec![3u32, 4];
+        let n = 7 * IMAGE_DIM * 2;
+        let mut data = vec![0u8; 4 + 16 * 2 + n];
+        data[4 + 16 * 2..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
+        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0 });
+        let mut prompt = vec![0u32; 10];
+        prompt[1..4].fill(IMAGE_TOKEN_ID);
+        prompt[5..9].fill(IMAGE_TOKEN_ID);
+        let s = Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 8,
+            flags: FLAG_IMAGES,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1],
+            prompt,
+            images: Some(part.clone()),
+            prediction: Vec::new(),
+        };
+        let b = Frame::Submit(s.clone()).encode();
+        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
+        assert_eq!(s.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+        // what rank 0 refuses, the mock refuses: a row short, a row over, no images, a span out of range
+        let with = |part: Vec<u8>| Frame::decode(T_SUBMIT, &Frame::Submit(Submit { images: Some(part), ..s.clone() }).encode()[8..], |_| 0);
+        assert!(with(part[..part.len() - 2].to_vec()).is_err());
+        assert!(with([part.clone(), vec![0, 0]].concat()).is_err());
+        let mut none = part.clone();
+        none[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(with(none).is_err());
+        let mut short = part.clone();
+        short[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(with(short).is_err());
+        // a text SUBMIT must not carry extra bytes, as before
+        let mut text = Frame::Submit(Submit { flags: 0, images: None, ..s.clone() }).encode();
+        text.extend_from_slice(&[0; 4]);
+        assert!(Frame::decode(T_SUBMIT, &text[8..], |_| 0).is_err());
+        // spans must sit on image placeholders of the prompt
+        let mut off = s.clone();
+        off.prompt[1] = 0;
+        assert!(off.image_spans().is_err());
+    }
+
+    #[test]
     fn roundtrip_and_layout() {
         let s = Submit {
             req_id: 7,
@@ -403,12 +528,24 @@ mod tests {
             prefix_hint: 5,
             stop_ids: vec![1],
             prompt: vec![0, 10, 20],
-            images: vec![],
+            images: None,
+            prediction: Vec::new(),
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(b.len(), 8 + 72 + 4 + 12); // header, SubmitHeader, stop id, prompt
         assert_eq!(u32::from_le_bytes(b[8 + 64..8 + 68].try_into().unwrap()), 3); // n_prompt at offset 64
-        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s));
+        assert_eq!(u32::from_le_bytes(b[8 + 68..8 + 72].try_into().unwrap()), 0); // reserved: no prediction
+        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
+        // copy drafts: a prediction rides after the prompt, its count in the reserved word; without the flag
+        // the frame is the one of before, whatever the field holds
+        let mut p = s.clone();
+        p.prediction = vec![5, 6];
+        assert_eq!(Frame::Submit(p.clone()).encode(), b);
+        p.flags |= FLAG_PREDICTION;
+        let bp = Frame::Submit(p.clone()).encode();
+        assert_eq!(bp.len(), b.len() + 8);
+        assert_eq!(u32::from_le_bytes(bp[8 + 68..8 + 72].try_into().unwrap()), 2);
+        assert_eq!(Frame::decode(T_SUBMIT, &bp[8..], |_| 0).unwrap(), Frame::Submit(p));
         let d = Done {
             req_id: 1,
             reason: DoneReason::Length,

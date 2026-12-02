@@ -19,6 +19,11 @@ fn usage() -> ! {
                                 or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
                                 kept across a turn's tool calls)
       --thinking                thinking on when a request does not say (default off)
+      --no-thinking             thinking off when a request does not say (the default; the later
+                                of --thinking and --no-thinking wins); requests can override it
+      --prediction              pass a request's `prediction` (OpenAI's predicted outputs: type content)
+                                to the engine as drafts (an engine with DSGB10_COPY=1 only; off: ignored)
+      --prediction-max N        the most prediction tokens sent: 65536
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
@@ -30,6 +35,20 @@ fn usage() -> ! {
                                 start (mode 600, in a directory of mode 700; it holds the
                                 conversations' text), so that the engine's kept sessions are found again
       --table-days N            sessions unused for longer are not kept: 7
+      --vision-addr HOST:PORT   accept image_url / image parts: the image encoder (tools/vision) turns
+                                them into embedding rows (docs/vision.md); without it images are refused
+      --max-body-mb N           the largest request body taken, in MiB: 64; a larger one is answered
+                                413. Raise it for requests that carry many large images or video
+                                inline; a body costs several times its size in memory while its
+                                request is prepared (docs/vision.md)
+      --max-image-rows N        the most image tokens (embedding rows) the images of one request may
+                                take together: 40000; more is answered 400. Memory on rank 0's box
+                                follows rows, not the number of images (docs/vision.md); at most 110000
+      --max-image-rows-in-flight N
+                                the most image tokens the image requests being answered may take
+                                together: 80000 (two full requests). A request with images that does
+                                not fit is answered 429 with Retry-After: 5 at once; text requests are
+                                never counted. Not below --max-image-rows
   dsfront admin --socket PATH <command>               one command to a server's admin socket; prints
                                                       the answer (docs/engine.md, \"Launch and stop\")
   dsfront mock-engine [options]                       a rank-0 stand-in (docs/protocol.md)
@@ -110,15 +129,21 @@ fn serve(args: &[String]) {
         ablit_model_name: opt(args, "--ablit-model-name").unwrap_or_default(),
         api_key,
         max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),
+        prediction: args.iter().any(|a| a == "--prediction"),
+        prediction_max: parse_opt(args, "--prediction-max", 65536usize),
         default_effort: parse_opt(args, "--effort", 75i64).clamp(1, 100),
         encoding: encoding_opt(args),
-        default_thinking: args.iter().any(|a| a == "--thinking"),
+        default_thinking: default_thinking(args),
         default_temperature: parse_opt(args, "--temperature", 1.0f32),
         default_top_p: parse_opt(args, "--top-p", 0.95f32),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
+        vision_addr: opt(args, "--vision-addr"),
+        max_image_rows: max_image_rows(args),
+        max_body_bytes: max_body_bytes(args),
+        max_image_rows_in_flight: max_image_rows_in_flight(args),
     };
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
@@ -236,6 +261,12 @@ fn mock_engine(args: &[String]) {
     }
 }
 
+/// Thinking for requests that do not say: off, unless --thinking is given. --no-thinking spells the
+/// default out; when both are given, the later one wins.
+fn default_thinking(args: &[String]) -> bool {
+    args.iter().rev().find(|a| *a == "--thinking" || *a == "--no-thinking").is_some_and(|a| a == "--thinking")
+}
+
 fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
@@ -243,6 +274,61 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 /// Every value of a repeatable option.
 fn opts(args: &[String], name: &str) -> Vec<String> {
     args.iter().enumerate().filter(|(_, a)| *a == name).filter_map(|(i, _)| args.get(i + 1).cloned()).collect()
+}
+
+/// --max-body-mb: the body limit in bytes (64 MiB unless raised).
+fn max_body_bytes(args: &[String]) -> usize {
+    let default_mb = dsfront::server::DEFAULT_MAX_BODY_BYTES >> 20;
+    let mb = parse_opt(args, "--max-body-mb", default_mb);
+    if !(1..=4096).contains(&mb) {
+        eprintln!("bad value for --max-body-mb: {mb} (1 to 4096)");
+        std::process::exit(2);
+    }
+    mb << 20
+}
+
+/// --max-image-rows: 1 to what the engine's frame has room for (100 images of 1100 rows).
+fn max_image_rows(args: &[String]) -> usize {
+    use dsfront::vision::{DEFAULT_MAX_IMAGE_ROWS, MAX_TOTAL_IMAGE_ROWS};
+    let n = parse_opt(args, "--max-image-rows", DEFAULT_MAX_IMAGE_ROWS);
+    if !(1..=MAX_TOTAL_IMAGE_ROWS).contains(&n) {
+        eprintln!("bad value for --max-image-rows: {n} (1 to {MAX_TOTAL_IMAGE_ROWS})");
+        std::process::exit(2);
+    }
+    n
+}
+
+/// --max-image-rows-in-flight: from --max-image-rows (below it a full request could never run) up.
+fn max_image_rows_in_flight(args: &[String]) -> usize {
+    let one = max_image_rows(args);
+    let n = parse_opt(args, "--max-image-rows-in-flight", dsfront::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT.max(one));
+    if n < one {
+        eprintln!("bad value for --max-image-rows-in-flight: {n} (not below --max-image-rows, {one})");
+        std::process::exit(2);
+    }
+    n
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{max_body_bytes, max_image_rows, max_image_rows_in_flight};
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn request_limits() {
+        assert_eq!(max_body_bytes(&args("dsfront serve")), 64 << 20, "the body limit is 64 MiB unless raised");
+        assert_eq!(max_body_bytes(&args("dsfront serve --max-body-mb 256")), 256 << 20);
+        assert_eq!(max_image_rows(&args("dsfront serve")), 40_000);
+        assert_eq!(max_image_rows(&args("dsfront serve --max-image-rows 99400")), 99_400);
+        assert_eq!(max_image_rows_in_flight(&args("dsfront serve")), 80_000, "two full requests unless set");
+        assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 40000")), 40_000);
+        assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 200000")), 200_000);
+        // a raised request cap raises the default with it: one full request always fits
+        assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows 99400")), 99_400);
+    }
 }
 
 fn load_tokenizer(args: &[String]) -> Tokenizer {
@@ -472,5 +558,23 @@ fn main() {
             }
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_thinking;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn thinking_flags() {
+        assert!(!default_thinking(&args("dsfront serve")), "off unless asked for");
+        assert!(default_thinking(&args("dsfront serve --thinking")));
+        assert!(!default_thinking(&args("dsfront serve --no-thinking")));
+        assert!(!default_thinking(&args("dsfront serve --thinking --no-thinking")), "the later flag wins");
+        assert!(default_thinking(&args("dsfront serve --no-thinking --model-name m --thinking")));
     }
 }

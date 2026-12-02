@@ -1,0 +1,119 @@
+{
+ "banner": {
+  "subtitle": "DeepSeek V4.1 Flash on 4x DGX Spark  ·  dsgx10 fork  ·  1M context  ·  images + video",
+  "stats": [
+   [
+    "90/147",
+    "chat/code, 1 user, tok/s"
+   ],
+   [
+    "413",
+    "16 users, distinct, tok/s"
+   ],
+   [
+    "1M",
+    "context"
+   ],
+   [
+    "10.8k",
+    "prefill tok/s"
+   ]
+  ]
+ },
+ "charts": [
+  {
+   "file": "c16.png",
+   "title": "16 users: total decode tok/s",
+   "sub": "4x DGX Spark (GB10) · TP4 over a 200G RoCE switch · 512 tok · temp 0",
+   "rows": [
+    [
+     "pico-dgx  distinct",
+     413,
+     "16 different prompts",
+     true
+    ],
+    [
+     "pico-dgx  copies",
+     441,
+     "same prompts repeated (v1 build)",
+     true
+    ],
+    [
+     "sglang tp4",
+     427,
+     "copies",
+     false
+    ],
+    [
+     "upstream dsgx10",
+     177,
+     "copies",
+     false
+    ]
+   ],
+   "note": "copies share experts and drafts, so they score ~15% higher than distinct prompts; we lead with distinct"
+  },
+  {
+   "file": "c1.png",
+   "title": "1 user: decode tok/s",
+   "sub": "1 user · temp 0 · our bench (not sparkDash) · 2026-11-19",
+   "rows": [
+    [
+     "pico-dgx  code",
+     147,
+     "3-prompt bench",
+     true
+    ],
+    [
+     "  before  code",
+     136.6,
+     "3-prompt bench",
+     false
+    ],
+    [
+     "upstream  code",
+     140,
+     "3-prompt bench",
+     false
+    ],
+    [
+     "sglang    code",
+     117,
+     "3-prompt bench",
+     false
+    ],
+    [
+     "pico-dgx  chat",
+     89.5,
+     "320-prompt set",
+     true
+    ],
+    [
+     "  before  chat",
+     86.2,
+     "320-prompt set",
+     false
+    ],
+    [
+     "pico-dgx  chat",
+     84,
+     "3-prompt bench",
+     true
+    ],
+    [
+     "upstream  chat",
+     80,
+     "3-prompt bench",
+     false
+    ],
+    [
+     "sglang    chat",
+     64,
+     "3-prompt bench",
+     false
+    ]
+   ],
+   "note": "chat is shown on both prompt sets; upstream and sglang were only measured on the 3-prompt bench"
+  }
+ ]
+}

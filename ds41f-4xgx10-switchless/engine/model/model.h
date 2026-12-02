@@ -28,6 +28,25 @@ struct Sampling {
 };
 using ops::SampleOut;
 
+// couple: which sampled requests go on the Gumbel path (ops::kSampGumbel in Sampling::top_k).
+//   DSGB10_GSAMPLE unset / 0: none: every request is sampled as before this change.
+//   1: sampled requests whose client sent NO seed (there is no earlier text for such a request to be equal to), and
+//      sampled requests without top-p / top-k (their sampler is the Gumbel-max one already; only their drafts change).
+//      A seeded top-p / top-k request keeps today's sampler and today's text.
+//   2: every sampled request (a seeded top-p / top-k request then gives ANOTHER text for its seed than before, from the
+//      same distribution, and the same one again from then on).
+// On the path: a truncated row takes the Gumbel-max winner among today's kept tokens; with DSGB10_GCOUPLE the drafts
+// are picked by the request's own noise. Greedy requests are never on it.
+int gsample_mode();  // model.cu: DSGB10_GSAMPLE, read once
+inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
+  int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
+  const int mode = gsample_mode();
+  if (mode <= 0) return top_k > 0 ? k : top_k;
+  const bool trunc = k > 0 || top_p < 1.f;
+  if (temperature > 0.f && (mode >= 2 || !seeded || !trunc)) k |= ops::kSampGumbel;
+  return k;
+}
+
 struct Sink;
 
 // A step of rows from several sessions (docs/batching.md, B2; Model::launch_batch). Row r is position
@@ -54,9 +73,9 @@ struct SpecCfg {
   int max_drafts = 5;  // 0..5
   int pos_end = 0;
   int force = -1;  // >= 0: draft from this token instead of the step's last sample (teacher-forced checks)
-  int probe[ops::kDrafts] = {-1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
+  int probe[ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
   int gate = ops::kGateThresh;
-  float step_ms[ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f};  // 0..5 drafts
+  float step_ms[ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};  // 0..5 drafts
 };
 
 // A batch spec step (docs/batching.md, B3: drafts across sessions; Model::launch_spec_batch and
@@ -75,6 +94,11 @@ struct SpecBatch {
   SpecCfg cfg;
   int pos_bound = 0;  // launch_verify_batch: the rows' last position at most (the context bucket)
   int budget = 0;     // night T2/T4: > 0: the next step's rows across the entries, at most (StepIn::rbudget)
+  // copy drafts (ops.h CopyWin; launch_verify_batch with Model::spec_copy()): copy_on, the windows (ent < 0 or
+  // n < 2: none), their tokens and the step's rows at most once a window is used
+  int copy_on = 0, copy_cap = 0;
+  ops::CopyWin copy[ops::kCopyWin] = {};
+  int32_t copy_tok[ops::kCopyTok] = {};
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
@@ -210,7 +234,7 @@ class Model {
   // launch_verify: the rows the step before chose (queued before it ends; pos_bound: their last
   // position at most, for the context bucket). A verify step's SampleOut holds the tokens it emits:
   // rows (1 + the drafts accepted) of row[], then next_* for the step after it.
-  void bind_spec(dsw::WeightFile& wf);
+  void bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft = nullptr);  // draft: mtp.* from it
   // the spec step's graph of every context bucket, captured now rather than at its first step (serve's
   // startup: ~0.2 GiB of device memory each)
   void spec_graphs();
@@ -231,6 +255,15 @@ class Model {
   int spec_batch_rows() const;
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
+  // Copy drafts (ops.h CopyWin; DSGB10_COPY=1 with session slots). spec_copy(): on. spec_layout(): batch verify
+  // step n's rows as the device lays them out, from ss [kMaxSess] (each entry's next_rows, next_pos0 and next_tok
+  // as the step before it reported them): its StepIn copied to *d and laid out (rows, tokens, pos, sess), ncopy
+  // [kMaxSess] the drafts each entry takes from a window; returns the rows. For the rows' Engram lookups
+  // (engram_late_rows), before the step is waited for and before four more are launched.
+  // history(): the token ids of slot s's sequence so far (set_tokens and the steps' rows).
+  bool spec_copy() const;
+  int spec_layout(uint64_t n, const ops::SpecState* ss, ops::StepIn* d, int* ncopy) const;
+  const std::vector<int32_t>& history(int slot) const;
   unsigned spec_batch_mismatches() const;
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
@@ -251,18 +284,11 @@ class Model {
   // CED chunks of one run (each chunk starting where the one before ended), P >= 128. Of the snapshots
   // only one at P covers the decoder layers; the others hold the encoder layers' rings only.
   void set_tokens(int pos0, int n, const int32_t* tokens);
-  // The vision tower (vision/vision.h) from its safetensors file: after prefill_init(), before the session
-  // store takes the free memory. Without it no prompt may hold an image position.
-  void load_vision(const std::string& path);
-  bool has_vision() const;
-  // A request's images, every rank alike (kCmdImages), before the prefill chunks that cover their spans:
-  // image k's span starts at prompt position pos; the tower runs now. Replaces the last request's set.
-  struct ImageIn {
-    int pos = 0;
-    vis::Grid g;
-    const uint8_t* pixels = nullptr;  // the letterboxed image (vis::Vision::encode)
-  };
-  void set_images(const std::vector<ImageIn>& images);
+  // Vision (docs/vision.md): image spans [lo[i], hi[i]) of the current slot's sequence and their rows
+  // (bf16 [sum (hi - lo)][kDim], copied), used by the prefill chunks that follow until set_images(0, ...):
+  // the rows replace the embeddings there, the span routes with ffn.gate.bias_vl and Engram leaves it
+  // alone. The history (set_tokens) must hold -1 at those positions. Text requests never call it.
+  void set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows);
   void prefill_lookup(int a, int M);
   // The prefill path's buffers and the weights it gathers, made now instead of by the first prefill:
   // every rank at the same point, after set_engram(). This rank's allocations come before ring's host
@@ -361,6 +387,12 @@ class Model {
   float last_logit(int r) const;
   // Step graphs instantiated so far.
   int graph_count() const;
+  // stack4 (the certified head's counters; false: off): steps, rows checked against the full head, mismatches,
+  // surviving CTAs (sum), the largest |coarse - exact| / bound seen (float bits), the most CTAs of a step, forced steps
+  bool cert_stats(uint32_t out[8]) const;
+  // stack4 (DSGB10_MH_DUMP): step n's rows of main_hidden [kMaxSessRows][15360] bf16 in pinned memory (valid once
+  // wait(n) returned, until step n + 4 runs); null: off or not this rank
+  const uint16_t* mh_dump(uint64_t n) const;
 
   int rank() const;
   cudaStream_t stream() const;

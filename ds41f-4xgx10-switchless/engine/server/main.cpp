@@ -305,11 +305,12 @@ struct Args {
   size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
   bool head_raw = false, no_l2pf = false;
-  int spec_drafts = 5;
+  std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
+  int spec_drafts = -1;  // blk7: -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
   float spec_thresh = -1.f;
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
   int spec_gate = model::ops::kGateThresh;
-  float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f};
+  float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
 };
 
 Args parse(int argc, char** argv) {
@@ -326,6 +327,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--golden") a.golden = val();
     else if (s == "--weights") a.weights = val();
     else if (s == "--vision") a.vision = val();  // the vision tower (vision/vision.h): prompts may hold images
+    else if (s == "--draft-weights") a.draft_weights = val();
     else if (s == "--hashmap") a.hashmap = val();
     else if (s == "--shard1") a.shard[0] = val();
     else if (s == "--shard14") a.shard[1] = val();
@@ -463,6 +465,7 @@ Args parse(int argc, char** argv) {
     if (v.empty()) die("no %s, and the fleet file %s has no RANK%d_%s", flag, fl.file.c_str(), a.rank, key);
   };
   path(a.weights, me.weights, "WEIGHTS", "--weights");
+  if (!a.draft_weights.empty()) a.draft_weights = comm::fleet_path(a.draft_weights, a.rank);
   if (!a.no_engram) {
     path(a.hashmap, me.hashmap, "HASHMAP", "--hashmap");
     std::string dir = me.engram;
@@ -477,7 +480,7 @@ Args parse(int argc, char** argv) {
     die("--chunk and --k must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
   if (a.small_rows < 0 || a.small_rows > model::kMaxSessRows)
     die("--small-rows must be 0..%d (a small turn runs as one step of one session)", model::kMaxSessRows);
-  if (a.batch_rows < 1 || a.batch_rows > model::kMaxSessRows)
+  if (a.batch_rows < 1 || a.batch_rows > (getenv("DSGB10_TF_SESSROWS") ? model::kMaxRows : model::kMaxSessRows))
     die("--batch-rows must be 1..%d (one session's rows in a step)", model::kMaxSessRows);
   if (a.mode == "serve") a.spec = !a.no_spec;  // the drafts change the speed, never the tokens
   if (a.mode == "serve") a.draft_fp8 = !a.draft_bf16;  // nor does the drafter's FP8 head
@@ -495,7 +498,8 @@ Args parse(int argc, char** argv) {
        a.chain_every < 0))
     die("--route-file FILE [--route-every 1..%d] [--chain-every N] [--props FILE]: --mode spectf only",
         model::kMaxSessRows);
-  if (a.spec_drafts < 0 || a.spec_drafts > model::ops::kDrafts) die("--spec-drafts must be 0..5");
+  if (a.spec_drafts < 0) a.spec_drafts = dspark::draft_rows();  // after every --setenv
+  if (a.spec_drafts > model::ops::kDrafts) die("--spec-drafts must be 0..%d", model::ops::kDrafts);
   if (a.spec && (a.mode == "decode" || a.mode == "generate") && !a.big)
     die("--spec: the prompt goes through the prefill path (--big), which fills the draft module's windows");
   for (int k : a.ks) {
@@ -530,6 +534,7 @@ uint64_t run_id(const Args& a) {
   };
   file(a.weights);
   if (!a.vision.empty()) file(a.vision);
+  if (!a.draft_weights.empty()) file(a.draft_weights);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
@@ -613,7 +618,7 @@ int main(int argc, char** argv) {
   dsw::LoadOptions lo;
   lo.threads = a.threads;
   lo.select = [&a](const dsw::DeviceTensor& t) {
-    if (t.name.rfind("mtp.", 0) == 0) return a.spec;
+    if (t.name.rfind("mtp.", 0) == 0) return a.spec && a.draft_weights.empty();
     if (t.name.rfind("layers.", 0) == 0) {
       const int L = std::atoi(t.name.c_str() + 7);
       return L >= a.first && L < a.layers;
@@ -624,7 +629,19 @@ int main(int argc, char** argv) {
   std::printf("rank %d: %.2f GiB of weights in %.1f s (%.2f GB/s)\n", a.rank, ls.bytes / 1073741824.0, ls.seconds, ls.gbps);
   m.bind(wf, ring);
   if (ring2) m.bind_ring2(*ring2);
-  if (a.spec) m.bind_spec(wf);
+  // --draft-weights: another drafter's mtp.* (same shapes and formats) from its own rank file; embed and head
+  // stay the model's. Drafts change the speed, never the tokens.
+  std::unique_ptr<dsw::WeightFile> dwf;
+  if (a.spec && !a.draft_weights.empty()) {
+    dwf = std::make_unique<dsw::WeightFile>(a.draft_weights, a.rank, comm::kRanks);
+    dsw::LoadOptions dlo;
+    dlo.threads = a.threads;
+    dlo.select = [](const dsw::DeviceTensor& t) { return t.name.rfind("mtp.", 0) == 0; };
+    const dsw::LoadStats ds = dwf->load(dlo);
+    std::printf("rank %d: drafter %s: %.2f GiB in %.1f s\n", a.rank, a.draft_weights.c_str(), ds.bytes / 1073741824.0,
+                ds.seconds);
+  }
+  if (a.spec) m.bind_spec(wf, dwf.get());
   if (!a.head_raw) {  // after bind_spec: DSpark's FP8 head comes from the raw one
     const double t1 = now_s();
     int raw = 0;
@@ -820,7 +837,7 @@ int main(int argc, char** argv) {
     c.tokens[0] = tok0;
     c.sp.temperature = a.temp;
     c.sp.top_p = a.top_p;
-    c.sp.top_k = a.top_k;
+    c.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true);  // couple: the tools' seed is a client's
     c.sp.seed = a.seed;
     c.max_new = n;
     c.limit = a.max_ctx;
@@ -855,6 +872,7 @@ int main(int argc, char** argv) {
                 e.vsteps, (double)e.verified / e.vsteps, (double)e.accepted / e.vsteps,
                 e.verified ? 100.0 * e.accepted / e.verified : 0.0, 1.0 + (double)e.accepted / e.vsteps, e.rows_hist[0],
                 e.rows_hist[1], e.rows_hist[2], e.rows_hist[3], e.rows_hist[4], e.rows_hist[5]);
+    if (e.rows_hist[6] + e.rows_hist[7]) std::printf("  steps verifying 6, 7 drafts: %d %d\n", e.rows_hist[6], e.rows_hist[7]);
     std::printf("  verify-length gate (%s): mean %.3f, min %.3f, max %.3f over %d steps\n",
                 a.spec_gate == model::ops::kGateRatio      ? "ratio; lambda, tokens per ms"
                 : a.spec_gate == model::ops::kGateMarginal ? "marginal; lambda, tokens per ms"
@@ -998,6 +1016,7 @@ int main(int argc, char** argv) {
       int32_t first = 0;
       uint64_t hash = 1469598103934665603ull;  // as decode mode's chosen_hash over its decode
       std::vector<int32_t> out;
+      std::vector<uint32_t> bits;  // exact: each sample's logit bits (DSGB10_TF_DUMP)
     };
     std::vector<Sess> ss;
     for (const char* q = a.batch.c_str(); *q;) {
@@ -1039,7 +1058,7 @@ int main(int argc, char** argv) {
       for (size_t k = 0; k < ss.size(); ++k) {
         BatchEntry& x = e[k];
         x.slot = ss[k].slot, x.pos0 = ss[k].ctx, x.max_new = per, x.limit = a.max_ctx;
-        x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = a.top_k, x.sp.seed = a.seed;
+        x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), x.sp.seed = a.seed;
         t[k].assign(toks.begin() + ss[k].ctx, toks.begin() + ss[k].ctx + per);
       }
       Cmd c{};
@@ -1053,6 +1072,7 @@ int main(int argc, char** argv) {
         s.out.push_back(o.row[row].token);  // the sample at its position: the golden token after it when equal
         uint32_t bits;
         std::memcpy(&bits, &o.row[row].value, 4);
+        s.bits.push_back(bits);
         s.hash = (s.hash ^ (uint32_t)o.row[row].token) * 1099511628211ull;
         s.hash = (s.hash ^ bits) * 1099511628211ull;
       });
@@ -1061,7 +1081,7 @@ int main(int argc, char** argv) {
         FILE* f = std::fopen(dp, "w");
         for (size_t k = 0; f && k < ss.size(); ++k) {
           std::fprintf(f, "%zu %d", k, ss[k].ctx);
-          for (int32_t t : ss[k].out) std::fprintf(f, " %d", t);
+          for (size_t i = 0; i < ss[k].out.size(); ++i) std::fprintf(f, " %d:%08x", ss[k].out[i], ss[k].bits[i]);
           std::fprintf(f, "\n");
         }
         if (f) std::fclose(f);
@@ -1088,7 +1108,7 @@ int main(int argc, char** argv) {
       BatchEntry& x = e[k];
       x.slot = ss[k].slot, x.pos0 = ss[k].ctx, x.token = ss[k].first;
       x.max_new = a.steps, x.limit = a.max_ctx;
-      x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = a.top_k, x.sp.seed = a.seed;
+      x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), x.sp.seed = a.seed;
     }
     Cmd c{};
     c.op = a.spec ? kCmdSpecBatch : kCmdBatch;  // B3 (--spec): drafts across the sessions, every one to its end

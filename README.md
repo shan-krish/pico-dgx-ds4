@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="pico-dgx-ds4: DeepSeek V4.1 Flash on 4x DGX Spark" width="100%">
+  <img src="assets/banner.png?v=6" alt="pico-dgx-ds4: DeepSeek V4.1 Flash on 4x DGX Spark" width="100%">
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
 
 ```
   ♡  a fork of blaesus/dsgx10 that lets many people share one 4-Spark DeepSeek  ♡
-     same single-user speed  ·  2.5x the multi-user throughput  ·  1M context
+     faster single-user  ·  2x+ the multi-user throughput  ·  1M context  ·  images
 ```
 
 > [!TIP]
@@ -21,24 +21,57 @@
 
 ## ✧ the numbers
 
-<p align="center"><img src="assets/c16.png" alt="16-user throughput" width="80%"></p>
-<p align="center"><img src="assets/c1.png" alt="single-user throughput" width="80%"></p>
+<p align="center"><img src="assets/c16.png?v=6" alt="16-user throughput" width="80%"></p>
+<p align="center"><img src="assets/c1.png?v=6" alt="single-user throughput" width="80%"></p>
 
 ```
 ┌──────────────────────────┬──────────────┬──────────────┬────────────┐
 │ metric                   │ upstream     │ pico-dgx-ds4 │ sglang tp4 │
 ├──────────────────────────┼──────────────┼──────────────┼────────────┤
-│ chat, 1 user             │ 80           │ 80           │ 64         │
-│ code, 1 user             │ 140          │ 138          │ 117        │
-│ 8 users, total           │ ~170         │ 330          │ 280        │
-│ 16 users, total          │ 177          │ 438          │ 427        │
-│ agents (8 x 80-300K ctx) │ ~150         │ 260          │ -          │
-│ prefill                  │ 10k          │ 10k          │ 5.3k       │
+│ chat, 1 user, 320 prompts│ -            │ 90.3 (86.2)  │ -          │
+│ chat, 1 user, 3 prompts  │ 80           │ 84           │ 64         │
+│ code, 1 user, 3 prompts  │ 140          │ 147          │ 117        │
+│ code, 1 user, 320 prompts│ -            │ 133.6 (128.2)│ -          │
+│ file rewrite, 1 user     │ -            │ 365-468      │ -          │
+│ 8 users, distinct        │ -            │ 345          │ -          │
+│ 16 users, distinct       │ -            │ 413          │ -          │
+│ 16 users, copies         │ 177          │ 441          │ 427        │
+│ agents (8 x 80-300K ctx) │ ~150         │ 260-270      │ -          │
+│ prefill                  │ 10k          │ 10.8k        │ 5.3k       │
 │ max context              │ 256K         │ 1M           │ 1M         │
-│ quality (qeval /75)      │ 71           │ 71 (c4, c16) │ 70         │
+│ images, video            │ no           │ yes          │ -          │
+│ quality (qeval /75)      │ 71           │ 71           │ 70         │
 └──────────────────────────┴──────────────┴──────────────┴────────────┘
-  tok/s · 4x DGX Spark, TP4 over a 200G RoCE switch · single-user = 9-run medians
+  tok/s · 4x DGX Spark, TP4 over a 200G RoCE switch · temp 0 · (in brackets: before stack4 + stack5)
+  Headline single-user: 90 chat (mean over 320 held-out prompts) / 147 code (3-prompt bench).
+  distinct = a different prompt per user; copies = prompts repeated (shares experts
+  and drafts, ~15% higher). Upstream and sglang were only measured with copies.
+  All numbers are our own bench, not sparkDash.
+  Single-user 3-prompt rows = 9-run medians of our bench on a test port, 2026-11-19, four cold
+    starts: chat 83.6 / 84.1 / 84.6 / 83.8, code 149.6 / 145.4 / 151.9 / 143.1 (2026-11-11, the
+    build before: 84.6 / 144.0). One-user chat is unchanged: the gains of this release are in
+    shared steps, prompt reading, sampled requests and long code. The 320-prompt rows were not
+    re-run for this release (140 of the prompts: same texts as the build they were measured on).
+  Before 2026-11-19 this line read: 27-run medians on the live build, 2026-11-11: 84.6 / 144.0
+    (2026-11-10, before stack5: 82.7 / 142.6; the medians swing by ±3 between runs). The
+    paired rows are the proof: the same 320 held-out prompts, same texts: chat 86.2 exact
+    build -> 89.5 with stack4 -> 90.3 with stack5 (89.2 without it, same binary, same hour).
+  On sparkDash 1.8.8's method (live build, 2026-11-11): prose 102.0, code 164.6; catalogs
+    80.7 / 132.4 / 156.0 (before stack5, same binary, same hour: 100.6 / 163.0;
+    78.8 / 128.8 / 154.1). Upstream README: 95 / 151.
+  16 users distinct = mean of 8 runs on a test port, 2026-11-19 (407.8 - 419.4; the build
+    before: 374 / 376 / 378). 8 users distinct: 340 and 350 (two runs). Prefill: a 48.7K-token
+    cold prompt, 8-10 starts (36K tokens: 10.7k; 8.7K tokens: 9.3k; 948K tokens: 10.2k). Copies
+    and agents were not re-run for this release and still show the build before (copies
+    441 / 448 / 439, 2026-11-11).
+  File rewrite = a reply that repeats its prompt with one edit (copy drafts, docs/copy.md): 1K /
+    4K / 8K-token files 365-370 / 459-465 / 468 tok/s, the same texts as without the feature
+    (164). Several rewrites at once gain almost nothing.
+    Reproduce the bench rows with tools/bench/bench.py.
+  A lossy relaxed-accept experiment (103 / 163) was tried and removed.
 ```
+
+A standard benchmark, by kind of text: NVIDIA's SPEED-Bench (880 prompts in 11 categories, replies up to 8,192 tokens) run with NVIDIA AIPerf, one stream and 16 streams, with draft acceptance per category: [docs/speed-bench.md](ds41f-4xgx10-switchless/docs/speed-bench.md).
 
 ## ✧ what changed
 
@@ -52,28 +85,151 @@
   wide step .......... DSGB10_WIDE=64, steps of 17-64 rows via prefill GEMMs + moe_prefill
   1-pass drafter ..... DSGB10_DRAFT1=6, every session drafts in one pass
   cost gate .......... DSGB10_WIDE_COST, wide only when the drafts pay for it
+  vision ............. image_url / base64 images via the checkpoint's own ViT (side encoder)
+  4-bit draft head ... --draft-head4 --draft-markov8 + DSGB10_HEAD4_C1=1 (one-user drafts only)
+  learned gate ....... DSGB10_CF_MLP=FILE, a small MLP decides how many drafts a step verifies
+  certified head ..... DSGB10_CERT=1, greedy steps read a coarse head + only the rows that can win
+  direct ring ........ DSGB10_RING_DIRECT=2, on a switch each rank writes to every rank itself (no relays)
+  v2: shared steps ... wide-step collectives, shared expert on a side stream, L2 prefetch, gate separation (same bits)
+  v2: sampled ........ DSGB10_GSAMPLE=1, Gumbel-max sampler + drafts with the same noise (same distribution)
+  v2: exact repeats .. DSGB10_REUSE_EXACT=1, a re-sent prompt gets its first reply
+  v2: copy drafts .... DSGB10_COPY=1, replies that repeat the prompt or a `prediction` verified 64 rows a step (same bits)
+  v2: more media ..... thinking options, 100 images per request, video input (pull requests by MiaAI-Lab)
+  (removed) relaxed accept: lossy single-user experiment, not part of the build (CHANGES.md #12)
 ```
 
 Per-commit details and measured before/after numbers are in [CHANGES.md](CHANGES.md); the design is in
 [docs/wide64.md](ds41f-4xgx10-switchless/docs/wide64.md).
 
+## ✧ stack5: sync without relays
+
+Upstream's collectives were built for a cabled ring: each box sends to its two neighbours and they relay to the box
+opposite. On a switch that second hop is not needed. With `DSGB10_RING_DIRECT=2` every box writes to all three others
+itself; buffers, flags and the order of every sum stay the same, so the results are the same bits. A 10 KB all-reduce went
+14.5 -> 9.9 us, the engine's step 0.2-0.6 ms shorter: chat +1.3 %, code +1.8 %, math +1.8 % on the 320 held-out prompts,
+same texts; 16 users with different prompts 364 -> 373 in the same window (live medians 368 -> 376). Two other levers were measured and not built: losslessly coded FP8 weights decoded inside
+the GEMV (about par with today's kernels, Huffman slower) and a 4-bit drafter body (the lost drafts cancel the shorter
+pass). The 100 tok/s chat target was not reached. Details: [docs/stack5.md](ds41f-4xgx10-switchless/docs/stack5.md).
+
+## ✧ stack4: three small single-user levers
+
+Three small changes for one user, stacked: chat +3.8 %, code +2.1 %, math +2.5 % on 320 held-out prompts, with the same
+texts. Details, proofs and what was measured but not built: [docs/stack4.md](ds41f-4xgx10-switchless/docs/stack4.md).
+
+```
+  1  4-bit draft head ...... the drafter's vocabulary head as MXFP4 and its Markov head as FP8
+                             (upstream's formats) for one-user drafts; multi-user passes keep
+                             the FP8 copy. Draft pass -0.3 ms. Drafts only propose.     +1.1 %
+  2  learned verify gate ... 15 numbers the draft pass already has (per depth: the shipped
+                             confidence, the top-1 margin, the top-1 log-probability) go
+                             through a 64-unit MLP that decides how many drafts to verify.
+                             Accepted drafts per step +5 % on chat.                     +1.1 %
+  3  certified LM head ..... greedy steps read the FP8 copy of the head for all rows, bound
+                             each row's error rigorously, and run the exact kernel only on
+                             rows that could still win. Same token, proven on 1.34 M real
+                             step rows with the full head beside it: 0 mismatches.      +1.5 %
+     (gains: chat tok/s on the 320 held prompts, each on top of the one before)
+```
+
+Honest note on "same output". Levers 1 and 3 keep every verify step as it was. Lever 2 changes which drafts get verified.
+Every token is still the full model's own top choice in the step that produced it, but this engine's logits depend slightly
+on how positions are grouped into steps, so a different grouping can flip a close call. With the shipped setting all 374
+test outputs are identical to the exact build's; with a looser setting (alpha 0.9) one of 320 changed by a word. The same
+effect already exists whenever another request shares a step.
+
+Ideas behind these, with thanks: DeepSeek's DSpark (arXiv 2607.05147), Carryover Drafting (arXiv 2609.14717), certhead
+(github.com/nickharris808/certhead) and CSV-Decode (arXiv 2511.21702), FR-Spec (arXiv 2502.14856), TVP (arXiv 2611.00588).
+
+## ✧ vision
+
+Images work through the normal OpenAI API (`image_url` with a `data:` URL or an http(s) URL, several per
+request). The checkpoint's own ViT + aligner runs as a small side encoder (~1 GB of GPU memory on rank 0), and the
+engine puts its rows in place of the image tokens during prefill only. Text requests take exactly the old path.
+
+```
+┌──────────────────────────────────┬────────────────────────────┐
+│ image checks (temp 0)            │ 15/15 (10 known answers,   │
+│                                  │ 2-image, image + 28K text, │
+│                                  │ http URL, bad image = 400) │
+│ TTFT added per image             │ ~0.17-0.47 s (median ~0.26)│
+│ encoder, warm                    │ 100-160 ms / image         │
+│ text after: chat / code c1       │ 81.9 / 144.4 (was 79.7/138)│
+│ text after: 16 distinct users    │ 380 (was 367)              │
+│ text after: agents, qeval        │ 266 (260), 71/72 (71/71)   │
+└──────────────────────────────────┴────────────────────────────┘
+  differences in text numbers are run-to-run noise; images 214-460 tokens each
+```
+
+Design, protocol and the full numbers: [docs/vision.md](ds41f-4xgx10-switchless/docs/vision.md).
+
 ## ✧ run it
+
+This is the exact build behind the numbers above (the engine source in this repo is the source of the binary we serve).
+
+```
+  1  hardware ....... 4x DGX Spark (GB10, 128 GB), ConnectX-7 links. We run TP4 through a 200G RoCE
+                      switch; upstream's switchless ring is the other supported cabling.
+  2  base setup ..... follow ds41f-4xgx10-switchless/README.md "How to use" (build, fleet file,
+                      weights, Engram shards). Build from THIS repo, not upstream:
+                        cd ds41f-4xgx10-switchless
+                        cmake -S engine -B engine/build && cmake --build engine/build -j4
+                        (cd frontend && cargo build --release -j4)
+  3  gate weights ... copy ds41f-4xgx10-switchless/tools/stack4/cfmlp_cml.bin to the SAME path on
+                      all four boxes (e.g. ~/cfmlp_cml.bin). The engine exits at start without it.
+  4  engine args .... the block below, through service.sh
+  5  images, video .. optional: start tools/vision/vision_encoder.py on rank 0 (video_frames.py
+                      beside it) and add --vision-addr 127.0.0.1:18950 to the front-end's
+                      arguments (docs/vision.md). Up to 100 images a request; caps:
+                      --max-image-rows 40000, --max-image-rows-in-flight 80000 (429 above it;
+                      we serve with 40000: one full image request at a time)
+  6  check .......... python3 tools/bench/bench.py http://127.0.0.1:PORT/v1/chat/completions c1 27
+                      python3 tools/bench/bench.py http://127.0.0.1:PORT/v1/chat/completions distinct 16
+```
 
 ```bash
 DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --big-slots 4 \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_OEA=4,12,9 \
   --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=64 \
-  --setenv DSGB10_WIDE_COST=24,2.2,57,1.1"
+  --setenv DSGB10_WIDE_COST=24,2.2,57,1.1 \
+  --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 \
+  --setenv DSGB10_CF_MLP=~/cfmlp_cml.bin --setenv DSGB10_CF_ALPHA=1.0 \
+  --setenv DSGB10_CERT=1 --setenv DSGB10_RING_DIRECT=2 \
+  --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 \
+  --setenv DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60 \
+  --setenv DSGB10_PF_TUNE=hc,small,down \
+  --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=5 \
+  --setenv DSGB10_REUSE_EXACT=1 \
+  --setenv DSGB10_RING_RSBAL=1 --setenv DSGB10_HEADG=2 \
+  --setenv DSGB10_GSAMPLE=1 --setenv DSGB10_GCOUPLE=0.8 \
+  --setenv DSGB10_GATE_SEP=1 \
+  --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_LOG=1 --setenv DSGB10_COPY_ENTER=32 \
+  --setenv DSGB10_COPY_SHARED=0 --setenv DSGB10_COPY_ROWS=64 \
+  --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 \
+  --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1"
+# DSGB10_RING_DIRECT=2 and DSGB10_RING_RSBAL=1 only when all four boxes are on one switch (every
+# rank reaches every rank in one hop). On upstream's cabled ring leave both out.
+# The DSGB10_L2PF budgets and DSGB10_GATE_SEP were fitted on GB10; every variable defaults to off.
+# The last three lines are copy drafts (docs/copy.md); add --prediction to the front-end's arguments
+# to accept the `prediction` request field. We serve the front-end with
+#   --vision-addr 127.0.0.1:18950 --prediction --max-image-rows-in-flight 40000
 ```
 
-The full 4-Spark setup (switch, kernel, weights, serve, benchmarks) is in its companion repo,
-**spark-deepseek-setup**. Drop `DSGB10_OEA` for a strictly lossless build.
+What to expect on that bench with nothing else on the endpoint: chat about 80-85 and code about 143-152 for one user
+(chat runs swing between ~75 and ~95 by prompt), about 410 tok/s for 16 users with different prompts. The 90.3 chat figure is the mean over our 320 held-out prompts, a different and larger prompt set.
+The confidence-gate weights were fitted on this checkpoint (DeepSeek V4.1 Flash, 1017 build); on another checkpoint the
+output stays the model's own, but the gain may differ.
+
+Drop `DSGB10_OEA` for a strictly lossless multi-user build (details:
+[docs/c1fast.md](ds41f-4xgx10-switchless/docs/c1fast.md)).
 
 ## ✧ credits
 
 ```
   engine, kernels, RoCE ring, drafter ...... Andy Shu, blaesus/dsgx10 (MIT)  ♡ thank you
   multi-user, 1M context, wide step ........ Pico (Patrick Moorhead), this fork
+  thinking options, 100 images, video ...... MiaAI-Lab (pull requests #4, #5, #6)
+  model, DSpark drafter .................... DeepSeek
+  stack4 ideas ............................. Carryover Drafting, certhead, CSV-Decode, FR-Spec, TVP (see above)
 ```
 
 The upstream LICENSE and NOTICE are unchanged and cover this fork. Upstream's README follows.

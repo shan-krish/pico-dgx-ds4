@@ -1,0 +1,9 @@
+2:   kFlagAblit = 8,     // this session's requests are served by the abliterated variant (Options::ablit)
+  // vision (docs/vision.md): after prompt[], uint32 n_images, ImageSpan spans[n_images], then the spans' rows,
+  // bf16 [sum rows][5120] in span order. Only image requests set it; a text SUBMIT is unchanged.
+  kFlagImages = 16,
+  // copy drafts (docs/copy.md): the client's `prediction` as token ids: SubmitHeader::reserved of them follow
+  // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
+  // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
+  kFlagPrediction = 32,
+3: @theirs

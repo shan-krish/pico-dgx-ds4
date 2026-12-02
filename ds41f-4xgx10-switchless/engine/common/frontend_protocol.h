@@ -38,8 +38,27 @@ enum SubmitFlags : uint32_t {
   kFlagKeep = 2,      // keep the session's state after DONE
   kFlagLogprobs = 4,  // send logprobs in TOKENS
   kFlagAblit = 8,     // this session's requests are served by the abliterated variant (Options::ablit)
-  kFlagImages = 16,   // the prompt is followed by uint32 n_images, then n_images x (ImageHeader, pixels)
+  // vision (docs/vision.md): after prompt[], uint32 n_images, ImageSpan spans[n_images], then the spans' rows,
+  // bf16 [sum rows][5120] in span order. Only image requests set it; a text SUBMIT is unchanged.
+  kFlagImages = 16,
+  // copy drafts (docs/copy.md): the client's `prediction` as token ids: SubmitHeader::reserved of them follow
+  // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
+  // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
+  kFlagPrediction = 32,
 };
+
+// An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
+// its rows (the encoder's: IMAGE_START, the aligner rows with IMAGE_NEW_LINE after each grid row,
+// IMAGE_END) replace the token embeddings there, the span routes with ffn.gate.bias_vl and is dead to Engram.
+struct ImageSpan {
+  uint32_t start;
+  uint32_t rows;
+  uint64_t hash;  // of the image's bytes (logs)
+};
+constexpr int kImageDim = 5120;
+constexpr uint32_t kMaxImages = 100;
+constexpr uint32_t kMaxImageRows = 1100;
+constexpr uint32_t kImageTokenId = 129264;
 
 struct SubmitHeader {
   uint64_t req_id;           // unique per connection
@@ -55,7 +74,7 @@ struct SubmitHeader {
   uint32_t prefix_hint;      // prompt tokens the front-end expects to match the session (advisory)
   uint32_t n_stop_ids;       // ids that end generation (EOS is in here)
   uint32_t n_prompt;         // >= 1
-  uint32_t reserved;
+  uint32_t reserved;         // kFlagPrediction: the prediction's token ids after prompt[]; else 0
 };
 
 // One image of a SUBMIT with kFlagImages (docs/vision.md): its span starts at prompt position pos and takes
@@ -130,7 +149,7 @@ static_assert(offsetof(SubmitHeader, n_prompt) == 64);
 static_assert(sizeof(HelloEngine) == 24);
 static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
-static_assert(sizeof(ImageHeader) == 24);
+static_assert(sizeof(ImageSpan) == 16);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 
