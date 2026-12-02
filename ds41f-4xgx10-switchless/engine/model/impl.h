@@ -155,7 +155,9 @@ struct Model::Impl {
   ops::StepIn *in_h, *in_d;  // pinned ring [kInSlots] (the host writes), device copy (kernels read)
   // Dual-variant serving (kernels/ablit.cu, Options::ablit): r and the per-layer lambda, on the device.
   bool ablit_on = false;
-  float *d_r = nullptr, *d_lam = nullptr;
+  float *d_r = nullptr;                    // r, on the device (a kernel argument)
+  float host_lam[kLayers] = {};            // lambda per layer: a HOST value (d_lam[L] from the host
+                                           // read device memory and segfaulted at the first step)
   int ablit_lo = 10, ablit_hi = 35;
   int32_t host_slot_var[kMaxSlots] = {};   // the server's per-slot variants for the current command
   int32_t* d_slot_var = nullptr;           // the same, on the device

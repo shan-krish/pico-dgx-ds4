@@ -213,11 +213,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
       die("model: %s: short body", f.c_str());
     fclose(fp);
     d_r = dalloc<float>(K);
-    d_lam = dalloc<float>(kLayers);
     std::vector<float> lam_full(kLayers, 0.f);
     for (uint32_t i = 0; i < nlam; i++) lam_full[lo + i] = lam[i];
     CUDA_CHECK(cudaMemcpy(d_r, r.data(), (size_t)K * 4, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_lam, lam_full.data(), (size_t)kLayers * 4, cudaMemcpyHostToDevice));
+    std::copy(lam_full.begin(), lam_full.end(), host_lam);
     d_slot_var = dalloc<int32_t>(kMaxSlots);
     CUDA_CHECK(cudaMemset(d_slot_var, 0, sizeof(int32_t) * kMaxSlots));
     ablit_on = true, ablit_lo = (int)lo, ablit_hi = (int)hi;
@@ -697,7 +696,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   // Dual-variant serving: rank-1 abliteration of the attention output, on this rank's wo_b partials.
   // Linear, so it commutes with the all-reduce below; rows of a stock session's slot are untouched.
   if (ablit_on && L >= ablit_lo && L <= ablit_hi)
-    dsk::ablit_rows(part, kDim, d_r, d_lam[L], d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+    dsk::ablit_rows(part, kDim, d_r, host_lam[L], d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
   l2pf(4, L, R);
   join(sa);
   ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);

@@ -185,11 +185,19 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return r;
     }
     let max_len = app.engine.info().map(|i| i.max_context);
-    let body = json!({"object": "list", "data": [{
+    let mut data = vec![json!({
         "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len},
-      { "id": app.cfg.ablit_model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.ablit_model_name, "max_model_len": max_len}]});
+        "root": app.cfg.model_name, "max_model_len": max_len,
+    })];
+    // only when the engine serves it (--ablit-model-name set): a name answered by stock weights is
+    // worse than no name at all
+    if !app.cfg.ablit_model_name.is_empty() {
+        data.push(json!({
+            "id": app.cfg.ablit_model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
+            "root": app.cfg.ablit_model_name, "max_model_len": max_len,
+        }));
+    }
+    let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
