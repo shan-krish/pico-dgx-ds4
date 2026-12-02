@@ -1711,7 +1711,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     };
     match obj.get("model") {
         Some(Value::String(m)) if !m.is_empty() => {
-            if *m != app.cfg.model_name {
+            if *m != app.cfg.model_name
+                && (app.cfg.ablit_model_name.is_empty() || *m != app.cfg.ablit_model_name)
+            {
                 let body = json!({"error": {
                     "message": format!("The model '{m}' does not exist"),
                     "type": "invalid_request_error", "param": "model", "code": "model_not_found"

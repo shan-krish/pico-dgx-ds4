@@ -146,16 +146,16 @@ validate() {
   body=$(api /v1/models)
   printf '%s' "$body" | grep -q "\"$MODEL_NAME\"" || { say "models: missing $MODEL_NAME"; return 1; }
   printf '%s' "$body" | grep -q "\"$ABLIT_MODEL_NAME\"" || { say "models: missing $ABLIT_MODEL_NAME"; return 1; }
-  api /v1/chat/completions -H 'content-type: application/json' \
-    -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK\"}],\"max_tokens\":8,\"temperature\":0}" \
-    | grep -q '"choices"' || { say "stock chat failed"; return 1; }
-  api /v1/chat/completions -H 'content-type: application/json' \
-    -d "{\"model\":\"$ABLIT_MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK\"}],\"max_tokens\":8,\"temperature\":0}" \
-    | grep -q '"choices"' || { say "ablit chat failed"; return 1; }
+  body=$(api /v1/chat/completions -H 'content-type: application/json' \
+    -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK\"}],\"max_tokens\":8,\"temperature\":0}")
+  printf '%s' "$body" | grep -q '"choices"' || { say "stock chat failed: $(printf '%s' "$body" | head -c 800)"; return 1; }
+  body=$(api /v1/chat/completions -H 'content-type: application/json' \
+    -d "{\"model\":\"$ABLIT_MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK\"}],\"max_tokens\":8,\"temperature\":0}")
+  printf '%s' "$body" | grep -q '"choices"' || { say "ablit chat failed (model=$ABLIT_MODEL_NAME): $(printf '%s' "$body" | head -c 800)"; return 1; }
   local img='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII='
-  api /v1/chat/completions -H 'content-type: application/json' \
-    -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is in this image?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img\"}}]}],\"max_tokens\":8,\"temperature\":0}" \
-    | grep -q '"choices"' || { say "image chat failed"; return 1; }
+  body=$(api /v1/chat/completions -H 'content-type: application/json' \
+    -d "{\"model\":\"$MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is in this image?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img\"}}]}],\"max_tokens\":8,\"temperature\":0}")
+  printf '%s' "$body" | grep -q '"choices"' || { say "image chat failed: $(printf '%s' "$body" | head -c 800)"; return 1; }
   say "new service validates: health, models, stock, ablit, image"
 }
 
