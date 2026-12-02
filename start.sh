@@ -153,6 +153,8 @@ export DSGB10_KEY_FILE="$API_KEY_FILE"
 export DSGB10_ENGINE_ARGS="${ARGS[*]} ${PICO_EXTRA:-}"
 export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding 1017 --prediction --max-image-rows-in-flight 40000"
 [ -n "$ABLIT_DIR" ] && [ -n "$ABLIT_MODEL_NAME" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --ablit-model-name $ABLIT_MODEL_NAME"
+# Native tower: accept image parts without the sidecar (the engine gets --vision above).
+[ -n "$VISION_WEIGHTS" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision"
 [ "$ENABLE_VISION" = "1" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision-addr 127.0.0.1:$VISION_PORT"
 
 echo "Starting Pico v2 (spark-max) | profile=$PROFILE | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT"

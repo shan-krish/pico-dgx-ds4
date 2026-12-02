@@ -57,8 +57,10 @@ pub struct ServerConfig {
     /// How long a request waits while the engine is down (the ring lent, or a restart) before it is
     /// answered 503 with Retry-After.
     pub hold: Duration,
-    /// vision: the image encoder's address (host:port); None: image input is refused as before
+    /// vision: the image encoder's address (host:port); None: no sidecar
     pub vision_addr: Option<String>,
+    /// vision: accept image parts (the native in-engine tower, or the sidecar above)
+    pub vision: bool,
     /// vision: the most rows (image tokens) the images of one request may take together
     /// (--max-image-rows); memory on rank 0's box follows rows, not the number of images
     pub max_image_rows: usize,
@@ -748,7 +750,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             return Err("only n = 1 is supported".into());
         }
     }
-    let mut messages = convert_messages(msgs, cfg.vision_addr.is_some())?;
+    let mut messages = convert_messages(msgs, cfg.vision || cfg.vision_addr.is_some())?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
 
     // tools + tool_choice ("auto" | "none" | "required" | {"type": "function", "function": {"name": "..."}})
@@ -1951,10 +1953,25 @@ pub(crate) mod tests {
             dump_dir: None,
             hold: Duration::from_secs(600),
             vision_addr: None,
+            vision: false,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
         }
+    }
+
+    #[test]
+    fn native_vision_accepts_image_parts_without_a_sidecar() {
+        let img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nK0AAAAASUVORK5CYII=";
+        let req = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": img}},
+        ]}]});
+        let mut c = cfg();
+        c.vision = true;
+        assert!(prepare(&c, &req).is_ok(), "native vision must accept an image part");
+        c.vision = false;
+        assert!(prepare(&c, &req).is_err(), "without vision the image part is refused");
     }
 
     #[test]
