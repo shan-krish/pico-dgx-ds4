@@ -860,7 +860,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads, ablit as u8);
             (plan, released, pred)
         })
         .await
