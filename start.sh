@@ -31,6 +31,9 @@ BIG_SLOTS="${BIG_SLOTS:-1}"
 WIDE_ROWS="${WIDE_ROWS:-640}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
+VISION_WEIGHTS="${VISION_WEIGHTS:-}"
+ABLIT_DIR="${ABLIT_DIR:-}"
+ABLIT_MODEL_NAME="${ABLIT_MODEL_NAME:-}"
 
 TOKENIZER="$DATA_DIR/ckpt-official/tokenizer.json"
 [ "$MODEL_VARIANT" = "abliterated" ] && [ -f "$DATA_DIR/ckpt-ablit/tokenizer.json" ] && TOKENIZER="$DATA_DIR/ckpt-ablit/tokenizer.json"
@@ -71,6 +74,16 @@ ARGS=(
 # Optional lossless external self-distilled drafter
 if [ -n "$DRAFT_WEIGHTS_TEMPLATE" ]; then
   ARGS+=("--draft-weights" "$DRAFT_WEIGHTS_TEMPLATE")
+fi
+
+# Native vision tower (in-engine ViT + aligner): prompts may hold images
+if [ -n "$VISION_WEIGHTS" ]; then
+  ARGS+=("--vision" "$VISION_WEIGHTS")
+fi
+
+# Dual-variant serving: the runtime rank-1 abliteration artifact (stock + abliterated from one checkpoint)
+if [ -n "$ABLIT_DIR" ]; then
+  ARGS+=("--ablit" "$ABLIT_DIR")
 fi
 
 # Optional lossless ConnectX-7 hardware ASIC hairpin
@@ -139,6 +152,7 @@ export DSGB10_PORT="$LISTEN_PORT"
 export DSGB10_KEY_FILE="$API_KEY_FILE"
 export DSGB10_ENGINE_ARGS="${ARGS[*]} ${PICO_EXTRA:-}"
 export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding 1017 --prediction --max-image-rows-in-flight 40000"
+[ -n "$ABLIT_DIR" ] && [ -n "$ABLIT_MODEL_NAME" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --ablit-model-name $ABLIT_MODEL_NAME"
 [ "$ENABLE_VISION" = "1" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision-addr 127.0.0.1:$VISION_PORT"
 
 echo "Starting Pico v2 (spark-max) | profile=$PROFILE | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT"
