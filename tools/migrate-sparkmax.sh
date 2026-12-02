@@ -66,6 +66,7 @@ old_start() {
   # shellcheck disable=SC1090
   source "$OLD_HOME/run/settings"
   export DSGB10_ADDR="$ADDR" DSGB10_PORT="$PORT" DSGB10_KEY_FILE="$KEY"
+  export DSGB10_PROD=1  # port 8888 is refused by service.sh without it
   export DSGB10_ENGINE_ARGS="$EARGS" DSGB10_FRONT_ARGS="$FARGS"
   export DSGB10_BIN="$BIN" DSGB10_FRONT_BIN="$FBIN"
   export MIN_AVAIL_GIB="$MIN_AVAIL_GIB" DSGB10_YIELD_IDLE_S="$YIELD_IDLE_S"
@@ -82,8 +83,8 @@ new_env() {
   export USE_HAIRPIN=0 ENABLE_VISION=0
   export VISION_WEIGHTS ABLIT_DIR ABLIT_MODEL_NAME
   export MAX_CTX SLOTS BIG_SLOTS WIDE_ROWS MIN_AVAIL_GIB
-  export CF_MLP_FILE="$NEW_TREE/cfmlp_wave3.bin"
-  export CF_MLP_LOSSLESS_FILE="$NEW_TREE/ds41f-4xgx10-switchless/tools/stack4/cfmlp_cml.bin"
+  export CF_MLP_FILE="$HOME/cfmlp_wave3.bin"
+  export CF_MLP_LOSSLESS_FILE="$HOME/cfmlp_cml.bin"
   export DRAFT_WEIGHTS_TEMPLATE=""
 }
 
@@ -125,6 +126,18 @@ prepare_links() {
   ln -sfn "$RANKFILES/engram-l14-r0of4.bin" "$DATA_DIR/engram/engram-l14-r0of4.bin"
   ln -sfn "$RANKFILES/engram_hashmap.bin" "$DATA_DIR/engram/engram_hashmap.bin"
   ln -sfn "$TOKENIZER_SRC" "$DATA_DIR/ckpt-official/tokenizer.json"
+}
+
+prepare_gates() {
+  # The CF_MLP gate is loaded by every rank; the new tree exists only on rank 0.
+  cp -f "$NEW_TREE/cfmlp_wave3.bin" "$HOME/cfmlp_wave3.bin"
+  cp -f "$NEW_TREE/ds41f-4xgx10-switchless/tools/stack4/cfmlp_cml.bin" "$HOME/cfmlp_cml.bin"
+  # shellcheck disable=SC1090
+  source "$NEW_FLEET"
+  local target
+  for target in "$RANK1_SSH" "$RANK2_SSH" "$RANK3_SSH"; do
+    scp -q "$HOME/cfmlp_wave3.bin" "$HOME/cfmlp_cml.bin" "$target:~/"
+  done
 }
 
 validate() {
@@ -179,6 +192,8 @@ apply() {
   ( cd "$NEW_TREE" && ./build.sh )
   say "preparing data links"
   prepare_links
+  say "copying CF_MLP gates to all ranks"
+  prepare_gates
   say "starting new service"
   ( cd "$NEW_TREE" && new_env && ./start.sh )
   say "validating new service"
