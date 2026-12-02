@@ -137,8 +137,6 @@ struct Request {
   ConnP conn;
   fe::SubmitHeader h{};
   std::vector<int32_t> stop, prompt;
-  std::vector<ImageCmd> images;  // kFlagImages: the images' grids and spans, in prompt order
-  std::vector<uint8_t> pixels;   // and their pixels, one after the other
   double t_recv = 0;
   // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
@@ -942,57 +940,6 @@ class Server {
     start(std::move(rq));
   }
 
-  // The prompt's image positions (negative ids) against the request's images: every image's span inside the
-  // prompt and in order, each span one id throughout, and no image position outside a span.
-  std::string check_images(const Request& r) const {
-    const std::vector<int32_t>& t = r.prompt;
-    if (!r.images.empty() && !o_.vision) return "images, and this engine has no vision tower (--vision)";
-    int next = 0, rows = 0;
-    for (const ImageCmd& x : r.images) {
-      const int s = x.pos, e = x.pos + x.grid().span();
-      if (s < next || e > (int)t.size()) return "an image span outside the prompt, or out of order";
-      for (int q = next; q < s; ++q)
-        if (model::image_id(t[q])) return "an image position outside every image's span";
-      for (int q = s; q < e; ++q)
-        if (t[q] != t[s] || !model::image_id(t[q])) return "an image span whose ids are not one image id";
-      rows += x.grid().rows();
-      next = e;
-    }
-    for (int q = next; q < (int)t.size(); ++q)
-      if (model::image_id(t[q])) return "an image position outside every image's span";
-    if (rows > model::kMaxImageRows) return "more than " + std::to_string(model::kMaxImageRows) + " image rows in one request";
-    return "";
-  }
-
-  // The tower over the images whose spans reach [q, n) (the rest is in the state already), every rank alike.
-  void images(const Request& r, int q) {
-    std::vector<ImageCmd> h;
-    std::vector<uint8_t> px;
-    size_t off = 0;
-    for (const ImageCmd& x : r.images) {
-      const size_t nb = x.grid().pixel_bytes();
-      if (x.pos + x.grid().span() > q) {
-        h.push_back(x);
-        px.insert(px.end(), r.pixels.begin() + off, r.pixels.begin() + off + nb);
-      }
-      off += nb;
-    }
-    if (h.empty()) return;
-    Cmd c{};
-    c.op = kCmdImages;
-    c.n = (int)h.size();
-    issue(c);
-    bcast_images(ring_, c, h, px, 0);
-    wd_.started = now_s();
-    run_images(m_, h, px);
-    wd_.started = 0;
-  }
-  static bool has_image(const std::vector<int32_t>& t, int a, int n) {
-    for (int i = a; i < a + n; ++i)
-      if (model::image_id(t[i])) return true;
-    return false;
-  }
-
   // A request checked, then its flight's first run.
   void start(Request&& rq) {
     Flight f;
@@ -1215,7 +1162,6 @@ class Server {
       if (!f.rq.spans.empty()) images(f.rq);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
-    images(f.rq, q);  // the tower's rows for the spans the prefill reaches
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
     int pos = q;
     model::SampleOut first{};
