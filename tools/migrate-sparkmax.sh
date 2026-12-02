@@ -11,6 +11,10 @@
 # for the whole apply. Nothing here converts weights; the current ~/rankfiles are reused.
 set -euo pipefail
 
+# The build.sh environment: non-interactive ssh does not put CUDA or cargo on PATH.
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
+export PATH="$HOME/.cargo/bin:$CUDA_HOME/bin:$PATH"
+
 OLD_TREE="${OLD_TREE:-$HOME/pico-vision}"
 OLD_HOME="${OLD_HOME:-$HOME/dsgb10/service}"
 OLD_FLEET="${OLD_FLEET:-$HOME/pico-ds4/ds41f-4xgx10-switchless/fleet/spark-ds4-ring.conf}"
