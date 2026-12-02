@@ -250,6 +250,7 @@ struct Model::Impl {
 
   std::unique_ptr<detail::Prefill> pf;
 
+  std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
   void spec_copy_save(int k, int R, cudaStream_t s);  // copy drafts: a wide spec body keeps kv source k's projections
