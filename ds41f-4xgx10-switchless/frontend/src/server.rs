@@ -469,7 +469,7 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
                     match p.get("type").and_then(Value::as_str) {
-                        Some("image_url" | "image") if vision => {}
+                        Some("image_url" | "image") if vision => out.push(p.clone()),
                         Some("input_image" | "video_url" | "input_audio" | "audio_url") if vision => {
                             return Err("audio and video input are not supported; images go in image_url parts".into())
                         }
