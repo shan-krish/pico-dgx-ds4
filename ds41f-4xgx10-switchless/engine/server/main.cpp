@@ -326,7 +326,6 @@ Args parse(int argc, char** argv) {
     else if (s == "--mode") a.mode = val();
     else if (s == "--golden") a.golden = val();
     else if (s == "--weights") a.weights = val();
-    else if (s == "--vision") a.vision = val();  // the vision tower (vision/vision.h): prompts may hold images
     else if (s == "--draft-weights") a.draft_weights = val();
     else if (s == "--hashmap") a.hashmap = val();
     else if (s == "--shard1") a.shard[0] = val();
@@ -533,7 +532,6 @@ uint64_t run_id(const Args& a) {
     h = keepfile::fnv(v, sizeof v, h);
   };
   file(a.weights);
-  if (!a.vision.empty()) file(a.vision);
   if (!a.draft_weights.empty()) file(a.draft_weights);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
