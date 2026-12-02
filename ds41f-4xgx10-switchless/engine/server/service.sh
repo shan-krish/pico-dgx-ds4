@@ -537,6 +537,16 @@ cmd_start() {
           health_ok && break
           sleep 2
         done
+        # /health can be 200 before the engine's abliterated path is ready: warm it before returning,
+        # or the first ablit chat after a restart fails and only the retry passes.
+        for _ in $(seq 1 20); do
+          code=$(curl -s -m 10 -o "$LOGS/ablit-warmup.out" -w '%{http_code}' -H "Authorization: Bearer $(cat "$KEY")" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"${ABLIT_MODEL_NAME:-DeepSeek-v4.1-Flash-Abliterated}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":false}" \
+            "http://$(addrs | head -n 1):$PORT/v1/chat/completions")
+          [ "$code" = 200 ] && break
+          log "ablit warmup: HTTP $code: $(head -c 400 "$LOGS/ablit-warmup.out" 2> /dev/null)"
+          sleep 1
+        done
         cmd_status
         return
         ;;
