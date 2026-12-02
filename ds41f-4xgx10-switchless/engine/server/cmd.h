@@ -132,14 +132,6 @@ void apply_ops(model::Model& m, const Cmd& c);
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
 model::Ctl to_ctl(const Cmd& c);
 
-// kCmdImages's payloads after bcast: c.n headers, then every image's pixels (vis::Grid::pixel_bytes each) in
-// order; rank 0 sends them, the others receive them. Then every rank runs the tower (Model::set_images).
-struct ImageCmd {
-  int32_t pos = 0, n_vit_h = 0, n_vit_w = 0, n_llm_h = 0, n_llm_w = 0, reserved = 0;
-  vis::Grid grid() const { return {n_vit_h, n_vit_w, n_llm_h, n_llm_w}; }
-};
-void bcast_images(comm::Ring& ring, const Cmd& c, std::vector<ImageCmd>& h, std::vector<uint8_t>& px, int rank);
-void run_images(model::Model& m, const std::vector<ImageCmd>& h, const std::vector<uint8_t>& px);
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.

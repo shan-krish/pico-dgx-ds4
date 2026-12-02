@@ -126,28 +126,6 @@ void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
   }
 }
 
-void bcast_images(comm::Ring& ring, const Cmd& c, std::vector<ImageCmd>& h, std::vector<uint8_t>& px, int rank) {
-  h.resize(c.n);
-  bcast_payload(ring, h.data(), h.size() * sizeof(ImageCmd), rank);
-  size_t bytes = 0;
-  for (const ImageCmd& x : h) {
-    if (!x.grid().valid()) die("cmd: bad image grid at %d", x.pos);
-    bytes += x.grid().pixel_bytes();
-  }
-  px.resize(bytes);
-  bcast_payload(ring, px.data(), bytes, rank);
-}
-
-void run_images(model::Model& m, const std::vector<ImageCmd>& h, const std::vector<uint8_t>& px) {
-  std::vector<model::Model::ImageIn> in;
-  size_t off = 0;
-  for (const ImageCmd& x : h) {
-    in.push_back({x.pos, x.grid(), px.data() + off});
-    off += x.grid().pixel_bytes();
-  }
-  m.set_images(in);
-}
-
 model::Ctl to_ctl(const Cmd& c) {
   model::Ctl t{};
   t.op = model::kOpStep;

@@ -673,8 +673,6 @@ int main(int argc, char** argv) {
       std::printf("free device memory after the prefill buffers, ranks 0-3: %.2f %.2f %.2f %.2f GiB\n",
                   all[0] / 1073741824.0, all[1] / 1073741824.0, all[2] / 1073741824.0, all[3] / 1073741824.0);
   }
-  // 5b. the vision tower and the buffers of its rows (serve), before the session store takes the free memory
-  if (a.mode == "serve" && !a.vision.empty()) m.load_vision(a.vision);
   // 6. serve: nothing takes device memory after startup (DESIGN.md's hardening list: CUDA takes only free
   // pages, and the page cache grows into them). The spec step's graphs of every context bucket first, then
   // the sessions' store: each rank offers its free device memory and its available host memory
