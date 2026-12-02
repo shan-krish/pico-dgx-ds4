@@ -1014,6 +1014,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
+        prompt_len: ids.len(),
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
