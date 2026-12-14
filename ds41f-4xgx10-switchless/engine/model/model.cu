@@ -1556,6 +1556,9 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
+  // Always bind per-row slot lookup for every decode/spec/verify graph capture (prefill clears cur_row_slot).
+  cur_row_slot = in_d->slot;
+  cur_all_var = 0;
   const bool lead = rank == 0 && sink;
   const bool inj = flags & kFlagInject, sub_in = flags & kFlagInjectSub, dumps = (flags & kFlagDump) && lead;
   ops::embed(embed, tok_d, R, x, pm[0], st);
