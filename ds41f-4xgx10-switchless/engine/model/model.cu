@@ -412,8 +412,8 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     } else {
       die("model: %s: unsupported ABLT version %u", f.c_str(), ver);
     }
-    d_slot_var = dalloc<int32_t>(kMaxSlots);
-    CUDA_CHECK(cudaMemset(d_slot_var, 0, sizeof(int32_t) * kMaxSlots));
+    d_slot_var = dalloc<int32_t>(kMaxUnits);
+    CUDA_CHECK(cudaMemset(d_slot_var, 0, sizeof(int32_t) * kMaxUnits));
     ablit_on = true;
   }
 }
@@ -649,7 +649,13 @@ size_t Model::Impl::code_head(int* raw_tiles) {
 void Model::set_slot_variants(const int32_t* v) { d_->set_slot_variants(v); }
 
 void Model::Impl::set_slot_variants(const int32_t* v) {
-  for (int i = 0; i < kMaxSlots; ++i) host_slot_var[i] = v ? v[i] : 0;
+  std::memset(host_slot_var, 0, sizeof host_slot_var);
+  if (v) {
+    for (int s = 0; s < nslots; ++s) {
+      const int u = unit_of[s];
+      if (u >= 0 && u < kMaxUnits) host_slot_var[u] = v[s];
+    }
+  }
   if (!ablit_on || !d_slot_var) return;
   CUDA_CHECK(cudaMemcpyAsync(d_slot_var, host_slot_var, sizeof host_slot_var, cudaMemcpyHostToDevice, st));
 }
@@ -950,11 +956,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   // Dual-variant serving: rank-1 abliteration of the attention output, on this rank's wo_b partials.
   // Linear, so it commutes with the all-reduce below; rows of a stock session's slot are untouched.
   if (ablit_ver == 1 && L >= ablit_lo && L <= ablit_hi) {
-    dsk::ablit_rows(part, kDim, d_r, host_lam[L], d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+    dsk::ablit_rows(part, kDim, d_r, host_lam[L], d_slot_var, cur_row_slot, R, kMaxUnits, cur_all_var, st);
   } else if (ablit_ver == 2 && host_s_attn[L] != 0.f) {
     dsk::ablit_rows_v2(part, kDim, d_ablit_b + (size_t)L * 2 * kDim,
                        d_ablit_g_attn ? d_ablit_g_attn + (size_t)L * kDim : nullptr, host_s_attn[L],
-                       d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+                       d_slot_var, cur_row_slot, R, kMaxUnits, cur_all_var, st);
   }
   l2pf(4, L, R);
   join(sa);
@@ -1074,7 +1080,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::ablit_shexp_delta(ymoe, kDim, hq_sh, hs_sh, kInterPart,
                              d_ablit_p_shexp + (size_t)L * 2 * kInterPart,
                              d_ablit_b + (size_t)L * 2 * kDim, host_s_shexp[L],
-                             d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+                             d_slot_var, cur_row_slot, R, kMaxUnits, cur_all_var, st);
     }
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
@@ -1091,7 +1097,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
         dsk::ablit_shexp_delta(ymoe + (size_t)r0 * kDim, kDim, hq_sh, hs_sh, kInterPart,
                                d_ablit_p_shexp + (size_t)L * 2 * kInterPart,
                                d_ablit_b + (size_t)L * 2 * kDim, host_s_shexp[L],
-                               d_slot_var, cur_row_slot ? cur_row_slot + r0 : nullptr, m, kMaxSlots, cur_all_var, st);
+                               d_slot_var, cur_row_slot ? cur_row_slot + r0 : nullptr, m, kMaxUnits, cur_all_var, st);
       }
     }
   } else if (wide) {
@@ -1117,7 +1123,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
         __nv_bfloat16* shout = dsk::moe_prefill_shout(moe_pws, R, kExperts);
         dsk::ablit_rows_v2(shout, kDim, d_ablit_b + (size_t)L * 2 * kDim,
                            d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
-                           d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+                           d_slot_var, cur_row_slot, R, kMaxUnits, cur_all_var, st);
       }
       mc.phases = 8 | 16;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
@@ -1128,7 +1134,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       __nv_bfloat16* shout = dsk::moe_prefill_shout(moe_pws, R, kExperts);
       dsk::ablit_rows_v2(shout, kDim, d_ablit_b + (size_t)L * 2 * kDim,
                          d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
-                         d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+                         d_slot_var, cur_row_slot, R, kMaxUnits, cur_all_var, st);
       mpc.phases = 8 | 16;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mpc);
     } else {
@@ -1145,7 +1151,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::ablit_shexp_delta(ymoe, kDim, hq_sh, hs_sh, kInterPart,
                              d_ablit_p_shexp + (size_t)L * 2 * kInterPart,
                              d_ablit_b + (size_t)L * 2 * kDim, host_s_shexp[L],
-                             d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+                             d_slot_var, cur_row_slot, R, kMaxUnits, cur_all_var, st);
     }
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);

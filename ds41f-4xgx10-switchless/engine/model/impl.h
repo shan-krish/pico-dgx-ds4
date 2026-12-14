@@ -170,7 +170,7 @@ struct Model::Impl {
   float *d_ablit_p_shexp = nullptr;        // v2: [kLayers][2][kInterPart] this rank's B^T W_2 slice
   float host_s_attn[kLayers] = {};         // v2: wo_b strength per layer (host value)
   float host_s_shexp[kLayers] = {};        // v2: shexp.w2 strength per layer (host value)
-  int32_t host_slot_var[kMaxSlots] = {};   // the server's per-slot variants for the current command
+  int32_t host_slot_var[kMaxUnits] = {};   // per-unit variants (indexed by unit_of[slot], matching in_d->slot & cur_unit)
   int32_t* d_slot_var = nullptr;           // the same, on the device
   const int32_t* cur_row_slot = nullptr;   // this step's row->slot map (null in prefill)
   int cur_all_var = 0;                     // prefill: the chunk's single variant
