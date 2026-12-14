@@ -1893,6 +1893,12 @@ void moe_routed_sh_act(void* ws, int M, const uint8_t** hq, const uint8_t** hs) 
   *hs = base + moe_hs_offset(M) + (size_t)slot_sh * rb * kJB;
 }
 
+void moe_rows_sh_act(void* ws, const uint8_t** hq, const uint8_t** hs) {
+  const uint8_t* base = static_cast<const uint8_t*>(ws);
+  *hq = base + (size_t)kWPicks * kInter;
+  *hs = base + (size_t)(kWPicks + kWRows) * kInter + (size_t)kWPicks * kJB;
+}
+
 namespace {
 
 // 9..16 rows: MoeCfg::up16/down16 pick from these (tensor cores; the builds that keep to their registers)

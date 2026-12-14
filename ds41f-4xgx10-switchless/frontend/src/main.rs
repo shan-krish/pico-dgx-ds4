@@ -35,6 +35,8 @@ fn usage() -> ! {
                                 start (mode 600, in a directory of mode 700; it holds the
                                 conversations' text), so that the engine's kept sessions are found again
       --table-days N            sessions unused for longer are not kept: 7
+      --vision                  accept image_url / image parts with the engine's native vision tower
+                                (the engine must be started with --vision WEIGHTS); no sidecar needed
       --vision-addr HOST:PORT   accept image_url / image parts: the image encoder (tools/vision) turns
                                 them into embedding rows (docs/vision.md); without it images are refused
       --max-body-mb N           the largest request body taken, in MiB: 64; a larger one is answered
@@ -141,6 +143,7 @@ fn serve(args: &[String]) {
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
         vision_addr: opt(args, "--vision-addr"),
+        vision: args.iter().any(|a| a == "--vision") || opt(args, "--vision-addr").is_some(),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         max_image_rows_in_flight: max_image_rows_in_flight(args),

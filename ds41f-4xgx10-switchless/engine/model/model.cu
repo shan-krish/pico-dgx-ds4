@@ -1068,6 +1068,14 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     else
       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
     dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
+    if (ablit_ver == 2 && host_s_shexp[L] != 0.f && d_ablit_p_shexp) {
+      const uint8_t *hq_sh = nullptr, *hs_sh = nullptr;
+      dsk::moe_rows_sh_act(moe_pws, &hq_sh, &hs_sh);
+      dsk::ablit_shexp_delta(ymoe, kDim, hq_sh, hs_sh, kInterPart,
+                             d_ablit_p_shexp + (size_t)L * 2 * kInterPart,
+                             d_ablit_b + (size_t)L * 2 * kDim, host_s_shexp[L],
+                             d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+    }
   } else if ((wx | lx) & 8) {  // exact: the decode MoE (its own top-6) in groups of 16 (wide) or 8 rows: each group reads its experts
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
@@ -1077,6 +1085,14 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, w.gate_bias, kExperts,
                       kRouteScale, w.moe, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
                       rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0);
+      if (ablit_ver == 2 && host_s_shexp[L] != 0.f && d_ablit_p_shexp) {
+        const uint8_t *hq_sh = nullptr, *hs_sh = nullptr;
+        dsk::moe_routed_sh_act(moe_ws, m, &hq_sh, &hs_sh);
+        dsk::ablit_shexp_delta(ymoe + (size_t)r0 * kDim, kDim, hq_sh, hs_sh, kInterPart,
+                               d_ablit_p_shexp + (size_t)L * 2 * kInterPart,
+                               d_ablit_b + (size_t)L * 2 * kDim, host_s_shexp[L],
+                               d_slot_var, cur_row_slot ? cur_row_slot + r0 : nullptr, m, kMaxSlots, cur_all_var, st);
+      }
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
