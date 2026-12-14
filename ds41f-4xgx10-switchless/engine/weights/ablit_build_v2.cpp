@@ -166,15 +166,19 @@ void compute_np_and_proj(const float* W, int M, int N, const float* b0, const fl
 
 int main(int argc, char** argv) {
   std::string ckpt_dir, edit_path, out_path;
+  float scale = 1.0f;
+  bool use_np = true;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--ckpt" && i + 1 < argc) ckpt_dir = argv[++i];
     else if (a == "--edit" && i + 1 < argc) edit_path = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
-    else die("usage: ablit_build_v2 --ckpt DIR --edit EDIT.safetensors --out ABLIT.bin");
+    else if (a == "--scale" && i + 1 < argc) scale = std::stof(argv[++i]);
+    else if (a == "--no-np") use_np = false;
+    else die("usage: ablit_build_v2 --ckpt DIR --edit EDIT.safetensors --out ABLIT.bin [--scale S] [--no-np]");
   }
   if (ckpt_dir.empty() || edit_path.empty() || out_path.empty())
-    die("usage: ablit_build_v2 --ckpt DIR --edit EDIT.safetensors --out ABLIT.bin");
+    die("usage: ablit_build_v2 --ckpt DIR --edit EDIT.safetensors --out ABLIT.bin [--scale S] [--no-np]");
 
   init_luts();
   const auto ckpt = dsw::Checkpoint::open(ckpt_dir);
@@ -203,20 +207,26 @@ int main(int argc, char** argv) {
     const std::string sa_key = "strength.layer" + std::to_string(L) + ".attn.wo_b";
     if (edit.has(sa_key)) {
       edit.read_f32(sa_key, &s_attn[L], 1);
+      s_attn[L] *= scale;
       if (s_attn[L] != 0.f) {
-        load_dequant_fp8(ckpt, "layers." + std::to_string(L) + ".attn.wo_b", kDim, kWobCols, W);
-        double md = 0.0, avg = 0.0;
-        compute_np_and_proj(W.data(), kDim, kWobCols, b0, b1, s_attn[L],
-                            g_attn.data() + (size_t)L * kDim, nullptr, nullptr, &md, &avg);
-        if (md > worst_attn_g) worst_attn_g = md;
-        sum_attn_g += avg;
+        if (use_np) {
+          load_dequant_fp8(ckpt, "layers." + std::to_string(L) + ".attn.wo_b", kDim, kWobCols, W);
+          double md = 0.0, avg = 0.0;
+          compute_np_and_proj(W.data(), kDim, kWobCols, b0, b1, s_attn[L],
+                              g_attn.data() + (size_t)L * kDim, nullptr, nullptr, &md, &avg);
+          if (md > worst_attn_g) worst_attn_g = md;
+          sum_attn_g += avg;
+          std::printf("L%02d wo_b  s=%.4f  max|g-1|=%.5f  mean|g-1|=%.5f\n", L, s_attn[L], md, avg);
+        } else {
+          std::printf("L%02d wo_b  s=%.4f  (np=false)\n", L, s_attn[L]);
+        }
         n_attn++;
-        std::printf("L%02d wo_b  s=%.4f  max|g-1|=%.5f  mean|g-1|=%.5f\n", L, s_attn[L], md, avg);
       }
     }
     const std::string ss_key = "strength.layer" + std::to_string(L) + ".ffn.shared_experts.w2";
     if (edit.has(ss_key)) {
       edit.read_f32(ss_key, &s_shexp[L], 1);
+      s_shexp[L] *= scale;
       if (s_shexp[L] != 0.f) {
         load_dequant_fp8(ckpt, "layers." + std::to_string(L) + ".ffn.shared_experts.w2", kDim, kInter, W);
         double md = 0.0, avg = 0.0;
@@ -227,7 +237,7 @@ int main(int argc, char** argv) {
         if (md > worst_sh_g) worst_sh_g = md;
         sum_sh_g += avg;
         n_sh++;
-        std::printf("L%02d shexp s=%.4f  max|g-1|=%.5f  mean|g-1|=%.5f\n", L, s_shexp[L], md, avg);
+        std::printf("L%02d shexp s=%.4f  (%s max|g-1|=%.5f)\n", L, s_shexp[L], use_np ? "np=true" : "np=false", md);
       }
     }
   }
@@ -236,14 +246,17 @@ int main(int argc, char** argv) {
   FILE* fp = std::fopen(tmp.c_str(), "wb");
   if (!fp) die("ablit_build_v2: cannot write %s", tmp.c_str());
   const char magic[4] = {'A', 'B', 'L', 'T'};
-  const uint32_t hdr[7] = {2u, (uint32_t)kDim, (uint32_t)kLayers, (uint32_t)kRank, (uint32_t)kInter, 7u, 0u};
-  if (std::fwrite(magic, 1, 4, fp) != 4 || std::fwrite(hdr, 4, 7, fp) != 7 ||
-      std::fwrite(basis.data(), 4, basis.size(), fp) != basis.size() ||
-      std::fwrite(s_attn.data(), 4, s_attn.size(), fp) != s_attn.size() ||
-      std::fwrite(s_shexp.data(), 4, s_shexp.size(), fp) != s_shexp.size() ||
-      std::fwrite(g_attn.data(), 4, g_attn.size(), fp) != g_attn.size() ||
-      std::fwrite(g_shexp.data(), 4, g_shexp.size(), fp) != g_shexp.size() ||
-      std::fwrite(p_shexp.data(), 4, p_shexp.size(), fp) != p_shexp.size())
+  const uint32_t aflags = use_np ? 7u : 4u;
+  const uint32_t hdr[7] = {2u, (uint32_t)kDim, (uint32_t)kLayers, (uint32_t)kRank, (uint32_t)kInter, aflags, 0u};
+  bool ok = std::fwrite(magic, 1, 4, fp) == 4 && std::fwrite(hdr, 4, 7, fp) == 7 &&
+            std::fwrite(basis.data(), 4, basis.size(), fp) == basis.size() &&
+            std::fwrite(s_attn.data(), 4, s_attn.size(), fp) == s_attn.size() &&
+            std::fwrite(s_shexp.data(), 4, s_shexp.size(), fp) == s_shexp.size();
+  if (ok && use_np)
+    ok = std::fwrite(g_attn.data(), 4, g_attn.size(), fp) == g_attn.size() &&
+         std::fwrite(g_shexp.data(), 4, g_shexp.size(), fp) == g_shexp.size();
+  if (ok) ok = std::fwrite(p_shexp.data(), 4, p_shexp.size(), fp) == p_shexp.size();
+  if (!ok)
     die("ablit_build_v2: write failed");
   std::fclose(fp);
   if (std::rename(tmp.c_str(), out_path.c_str()) != 0) die("ablit_build_v2: rename failed");

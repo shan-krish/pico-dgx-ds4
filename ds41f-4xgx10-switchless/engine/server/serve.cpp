@@ -677,6 +677,7 @@ class Server {
     }
     for (size_t s = slot_.size(); s < model::kMaxSlots; ++s) c.slot_var[s] = 0;
     bcast(ring_, c);
+    m_.set_slot_variants(c.slot_var);
     apply_ops(m_, c);
   }
   // State operations on every rank, in commands of kMaxOps.
