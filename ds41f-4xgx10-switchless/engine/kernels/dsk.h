@@ -248,6 +248,8 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st,
                 int* idx_out = nullptr, float* wts_out = nullptr);
+// Shared-expert quantised intermediate activation pointers inside moe_routed workspace ws (row stride 576 / 18).
+void moe_routed_sh_act(void* ws, int M, const uint8_t** hq, const uint8_t** hs);
 
 // ---- Prefill (prefill.cu): GEMMs for chunks of M rows (any M >= 1; built for 128..8192) on tensor
 // cores, reading the same weight layouts as the decode kernels. Row-major activations and outputs.
@@ -305,6 +307,8 @@ struct MoePCfg {
 };
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
+// Shared-expert output buffer [M][5120] bf16 inside moe_prefill workspace ws (populated by phase 2).
+__nv_bfloat16* moe_prefill_shout(void* ws, int M, int E);
 // Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
 bool moe_prefill_fuses(int M);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;
@@ -343,5 +347,19 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
 void ablit_rows(__nv_bfloat16* y, int K, const float* r, float lam, const int* slot_var, const int32_t* slot, int R,
                 int nslots, int all_var, cudaStream_t st);
 void ablit_row_reference(float* y, int K, const float* r, float lam);
+
+// Rank-2 + optional row-norm-preserving abliteration (ABLT v2):
+// y[r] <- g * (y[r] - lam * B * (B^T y[r])) where B is [2][K] (row-major: b0[K], b1[K]) and g is [K] (nullable).
+void ablit_rows_v2(__nv_bfloat16* y, int K, const float* basis, const float* g, float lam,
+                   const int* slot_var, const int32_t* slot, int R, int nslots, int all_var, cudaStream_t st);
+void ablit_row_v2_reference(float* y, int K, const float* basis, const float* g, float lam);
+
+// Shared-expert decode delta (ABLT v2): adds -lam * B * (P * dequant(hq_sh, hs_sh)) to fp32 ymoe[r] for active rows.
+// P is [2][inter] (this rank's columns of B^T W_2), basis is [2][K], hq_sh [R][inter] e4m3, hs_sh [R][inter/32] ue8m0.
+void ablit_shexp_delta(float* ymoe, int K, const uint8_t* hq_sh, const uint8_t* hs_sh, int inter,
+                       const float* P, const float* basis, float lam,
+                       const int* slot_var, const int32_t* slot, int R, int nslots, int all_var, cudaStream_t st);
+void ablit_shexp_delta_reference(float* ymoe, int K, const uint8_t* hq_sh, const uint8_t* hs_sh, int inter,
+                                 const float* P, const float* basis, float lam);
 
 }  // namespace dsk

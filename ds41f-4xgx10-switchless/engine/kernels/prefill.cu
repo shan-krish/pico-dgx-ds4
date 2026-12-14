@@ -1594,6 +1594,8 @@ void prefill_tuning(const PrefillTuning& t) { g_tune = t; }
 
 size_t moe_prefill_workspace_bytes(int M, int E) { return carve(nullptr, M, E).bytes; }
 
+__nv_bfloat16* moe_prefill_shout(void* ws, int M, int E) { return carve(ws, M, E).shout; }
+
 bool moe_prefill_fuses(int M) {
   const size_t P = (size_t)M * kTopK;
   return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;

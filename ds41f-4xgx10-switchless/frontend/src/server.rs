@@ -948,6 +948,7 @@ mod tests {
     fn cfg() -> ServerConfig {
         ServerConfig {
             model_name: "m".into(),
+            ablit_model_name: String::new(),
             api_key: None,
             max_tokens_cap: 32768,
             default_effort: 75,

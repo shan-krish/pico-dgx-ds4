@@ -13,6 +13,9 @@ target_link_libraries(dsw_convert PRIVATE dsw_host dsk_kernels CUDA::cudart_stat
 add_executable(dsw_verify verify.cpp)
 target_link_libraries(dsw_verify PRIVATE dsw_host)
 
+add_executable(ablit_build_v2 ablit_build_v2.cpp)
+target_link_libraries(ablit_build_v2 PRIVATE dsw_host)
+
 add_library(dsw_loader STATIC loader.cpp)
 target_link_libraries(dsw_loader PUBLIC dsw_host CUDA::cudart_static)
 

@@ -432,8 +432,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
     dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
     // Dual-variant serving: the chunk's rows are all one session's, so one table entry decides.
-    if (ablit_on && L >= ablit_lo && L <= ablit_hi)
+    if (ablit_ver == 1 && L >= ablit_lo && L <= ablit_hi) {
       dsk::ablit_rows(p.sub, kDim, d_r, host_lam[L], nullptr, nullptr, n, kMaxSlots, cur_all_var, st);
+    } else if (ablit_ver == 2 && host_s_attn[L] != 0.f) {
+      dsk::ablit_rows_v2(p.sub, kDim, d_ablit_b + (size_t)L * 2 * kDim,
+                         d_ablit_g_attn ? d_ablit_g_attn + (size_t)L * kDim : nullptr, host_s_attn[L],
+                         nullptr, nullptr, n, kMaxSlots, cur_all_var, st);
+    }
     boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
   }
 }
@@ -469,6 +474,12 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = 1 | 2 | 4;
   dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+  if (ablit_ver == 2 && host_s_shexp[L] != 0.f) {
+    __nv_bfloat16* shout = dsk::moe_prefill_shout(p.moe_ws, M, kExperts);
+    dsk::ablit_rows_v2(shout, kDim, d_ablit_b + (size_t)L * 2 * kDim,
+                       d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
+                       nullptr, nullptr, M, kMaxSlots, cur_all_var, st);
+  }
   const bool fuses = dsk::moe_prefill_fuses(M);
   for (int c = 0; c < kColGroups; ++c) {
     mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
