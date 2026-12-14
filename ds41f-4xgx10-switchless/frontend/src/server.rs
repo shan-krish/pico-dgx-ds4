@@ -1217,7 +1217,7 @@ pub(crate) mod tests {
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {
             model_name: "m".into(),
-            ablit_model_name: "a".into(),
+            ablit_model_name: String::new(),
             api_key: None,
             max_tokens_cap: 32768,
             prediction: true,

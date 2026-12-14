@@ -1885,6 +1885,14 @@ double scale_code(const uint8_t* s, int E, int N, int KB, uint32_t* code, int* b
 
 size_t moe_workspace_bytes() { return kCtrOff + 2 * sizeof(int); }
 
+void moe_routed_sh_act(void* ws, int M, const uint8_t** hq, const uint8_t** hs) {
+  const int rb = row_budget(M);
+  const int slot_sh = rb * kTopK;
+  const uint8_t* base = static_cast<const uint8_t*>(ws);
+  *hq = base + (size_t)slot_sh * rb * kInter;
+  *hs = base + moe_hs_offset(M) + (size_t)slot_sh * rb * kJB;
+}
+
 namespace {
 
 // 9..16 rows: MoeCfg::up16/down16 pick from these (tensor cores; the builds that keep to their registers)

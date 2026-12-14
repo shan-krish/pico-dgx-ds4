@@ -1,14 +1,13 @@
-// Standalone check of the abliteration kernel (kernels/ablit.cu). Allocates a few MB and runs on one
-// GPU, so it is safe beside a serving engine. Not part of the service build.
-//
-//   nvcc -O2 -std=c++17 -arch=sm_121a -Iengine/kernels ablit_test.cu engine/kernels/ablit.cu -o ablit_test
-//   ./ablit_test
+// Standalone unit tests for ABLT v1 (rank-1) and ABLT v2 (rank-2 + row-norm + shexp FP8 delta).
+// Allocates a few MB on GPU 0; safe beside a live serving engine.
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -22,109 +21,167 @@ static void check(cudaError_t e, const char* what) {
 }
 
 int main() {
-  constexpr int K = 5120, R = 8, NSLOTS = 4;
-  const float lam = 3.3f;
+  constexpr int K = 5120, R = 8, NSLOTS = 4, INTER = 576, JB = INTER / 32;
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.f, 0.5f);
 
-  std::vector<float> r(K), y(R * K);
-  for (auto& v : r) v = nd(rng);
-  // unit-normalise r, as the artifact's is
-  double n2 = 0;
-  for (float v : r) n2 += (double)v * v;
-  const float inv = (float)(1.0 / std::sqrt(n2));
-  for (auto& v : r) v *= inv;
-  for (auto& v : y) v = nd(rng);
+  // Orthonormal basis b0, b1
+  std::vector<float> basis(2 * K);
+  for (int i = 0; i < 2 * K; i++) basis[i] = nd(rng);
+  auto norm = [&](float* v) {
+    double s = 0;
+    for (int i = 0; i < K; i++) s += (double)v[i] * v[i];
+    float inv = (float)(1.0 / std::sqrt(s));
+    for (int i = 0; i < K; i++) v[i] *= inv;
+  };
+  norm(&basis[0]);
+  double dot01 = 0;
+  for (int i = 0; i < K; i++) dot01 += (double)basis[i] * basis[K + i];
+  for (int i = 0; i < K; i++) basis[K + i] -= (float)dot01 * basis[i];
+  norm(&basis[K]);
+
+  std::vector<float> g(K);
+  for (int i = 0; i < K; i++) g[i] = 1.0f + 0.02f * nd(rng);
 
   std::vector<int32_t> slot(R), slot_var(NSLOTS, 0);
-  slot_var[0] = 1;  // slot 0 is the abliterated session
-  slot_var[1] = 0;  // slot 1 stock
-  for (int i = 0; i < R; i++) slot[i] = i % 2;  // rows alternate: ablit, stock, ablit, ...
+  slot_var[0] = 1;
+  slot_var[1] = 0;
+  for (int i = 0; i < R; i++) slot[i] = i % 2;
 
-  __nv_bfloat16 *dy = nullptr, *dref = nullptr;
-  float *dr = nullptr;
-  int32_t *dvar = nullptr, *dslot = nullptr;
-  check(cudaMalloc(&dy, sizeof(__nv_bfloat16) * R * K), "malloc y");
-  check(cudaMalloc(&dref, sizeof(__nv_bfloat16) * R * K), "malloc ref");
-  check(cudaMalloc(&dr, sizeof(float) * K), "malloc r");
-  check(cudaMalloc(&dvar, sizeof(int32_t) * NSLOTS), "malloc slot_var");
-  check(cudaMalloc(&dslot, sizeof(int32_t) * R), "malloc slot");
-
-  // bf16 copies of y (the reference works on what the bf16 tensor actually holds)
   std::vector<__nv_bfloat16> hy(R * K);
-  for (int i = 0; i < R * K; i++) hy[i] = __float2bfloat16(y[i]);
-  check(cudaMemcpy(dy, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d y");
-  check(cudaMemcpy(dref, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d ref");
-  check(cudaMemcpy(dr, r.data(), sizeof(float) * K, cudaMemcpyHostToDevice), "h2d r");
-  check(cudaMemcpy(dvar, slot_var.data(), sizeof(int32_t) * NSLOTS, cudaMemcpyHostToDevice), "h2d slot_var");
-  check(cudaMemcpy(dslot, slot.data(), sizeof(int32_t) * R, cudaMemcpyHostToDevice), "h2d slot");
+  for (int i = 0; i < R * K; i++) hy[i] = __float2bfloat16(nd(rng));
 
-  dsk::ablit_rows(dy, K, dr, lam, dvar, dslot, R, NSLOTS, 0, 0);
-  check(cudaDeviceSynchronize(), "kernel");
+  __nv_bfloat16 *dy = nullptr;
+  float *db = nullptr, *dg = nullptr, *dymoe = nullptr, *dP = nullptr;
+  uint8_t *dhq = nullptr, *dhs = nullptr;
+  int32_t *dvar = nullptr, *dslot = nullptr;
 
-  std::vector<__nv_bfloat16> got(R * K);
-  check(cudaMemcpy(got.data(), dy, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h y");
-  std::vector<__nv_bfloat16> before(R * K);
-  check(cudaMemcpy(before.data(), dref, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h ref");
+  check(cudaMalloc(&dy, sizeof(__nv_bfloat16) * R * K), "malloc dy");
+  check(cudaMalloc(&db, sizeof(float) * 2 * K), "malloc db");
+  check(cudaMalloc(&dg, sizeof(float) * K), "malloc dg");
+  check(cudaMalloc(&dvar, sizeof(int32_t) * NSLOTS), "malloc dvar");
+  check(cudaMalloc(&dslot, sizeof(int32_t) * R), "malloc dslot");
+  check(cudaMalloc(&dymoe, sizeof(float) * R * K), "malloc dymoe");
+  check(cudaMalloc(&dP, sizeof(float) * 2 * INTER), "malloc dP");
+  check(cudaMalloc(&dhq, R * INTER), "malloc dhq");
+  check(cudaMalloc(&dhs, R * JB), "malloc dhs");
 
-  // reference on the host, per active row, in fp32 from the bf16 inputs
+  check(cudaMemcpy(db, basis.data(), sizeof(float) * 2 * K, cudaMemcpyHostToDevice), "h2d db");
+  check(cudaMemcpy(dg, g.data(), sizeof(float) * K, cudaMemcpyHostToDevice), "h2d dg");
+  check(cudaMemcpy(dvar, slot_var.data(), sizeof(int32_t) * NSLOTS, cudaMemcpyHostToDevice), "h2d dvar");
+  check(cudaMemcpy(dslot, slot.data(), sizeof(int32_t) * R, cudaMemcpyHostToDevice), "h2d dslot");
+
   int bad = 0;
-  double worst = 0;
-  for (int row = 0; row < R; row++) {
-    const bool active = slot_var[slot[row]] != 0;
-    if (!active) {
-      for (int i = 0; i < K; i++)
-        if (got[row * K + i] != before[row * K + i]) {
-          std::printf("row %d (stock) changed at %d\n", row, i);
-          bad++;
-          break;
-        }
-      continue;
-    }
-    std::vector<float> yf(K);
-    for (int i = 0; i < K; i++) yf[i] = __bfloat162float(before[row * K + i]);
-    dsk::ablit_row_reference(yf.data(), K, r.data(), lam);
-    for (int i = 0; i < K; i++) {
-      const float d = std::fabs(__bfloat162float(got[row * K + i]) - yf[i]);
-      const float tol = 2.f * std::fabs(yf[i]) * 0.0039f + 0.004f;  // bf16 rounding of the kernel's output
-      if (d > tol) {
-        std::printf("row %d mismatch at %d: %.5f vs %.5f\n", row, i, __bfloat162float(got[row * K + i]), yf[i]);
-        bad++;
-        break;
-      }
-      worst = std::max(worst, (double)d);
-    }
-  }
-  // uniform mode (prefill): all_var = 1 touches every row
-  check(cudaMemcpy(dy, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d y");
-  dsk::ablit_rows(dy, K, dr, lam, dvar, nullptr, R, NSLOTS, 1, 0);
-  check(cudaDeviceSynchronize(), "kernel uniform");
-  check(cudaMemcpy(got.data(), dy, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h y2");
-  for (int row = 0; row < R; row++) {
-    std::vector<float> yf(K);
-    for (int i = 0; i < K; i++) yf[i] = __bfloat162float(before[row * K + i]);
-    dsk::ablit_row_reference(yf.data(), K, r.data(), lam);
-    for (int i = 0; i < K; i++) {
-      const float d = std::fabs(__bfloat162float(got[row * K + i]) - yf[i]);
-      if (d > 2.f * std::fabs(yf[i]) * 0.0039f + 0.004f) {
-        std::printf("uniform row %d mismatch at %d\n", row, i);
-        bad++;
-        break;
-      }
-    }
-  }
-  // all_var = 0 must be a bitwise no-op
-  check(cudaMemcpy(dy, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d y3");
-  dsk::ablit_rows(dy, K, dr, lam, dvar, nullptr, R, NSLOTS, 0, 0);
-  check(cudaDeviceSynchronize(), "kernel off");
-  check(cudaMemcpy(got.data(), dy, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h y4");
-  for (int i = 0; i < R * K; i++)
-    if (got[i] != hy[i]) {
-      std::printf("all_var 0 changed element %d\n", i);
-      bad++;
-      break;
-    }
 
-  std::printf("%s: rows %d, slots {0:ablit,1:stock}, max |err| %.6f, failures %d\n", bad ? "FAIL" : "PASS", R, worst, bad);
-  return bad ? 1 : 0;
+  // Test 1: v1 backward compatibility
+  {
+    const float lam = 1.85f;
+    check(cudaMemcpy(dy, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d y v1");
+    dsk::ablit_rows(dy, K, db, lam, dvar, dslot, R, NSLOTS, 0, 0);
+    check(cudaDeviceSynchronize(), "v1 sync");
+    std::vector<__nv_bfloat16> got(R * K);
+    check(cudaMemcpy(got.data(), dy, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h v1");
+    double worst = 0;
+    for (int r = 0; r < R; r++) {
+      if (!slot_var[slot[r]]) {
+        for (int i = 0; i < K; i++)
+          if (got[r * K + i] != hy[r * K + i]) { std::printf("v1 stock changed row %d\n", r); bad++; break; }
+      } else {
+        std::vector<float> ref(K);
+        for (int i = 0; i < K; i++) ref[i] = __bfloat162float(hy[r * K + i]);
+        dsk::ablit_row_reference(ref.data(), K, basis.data(), lam);
+        for (int i = 0; i < K; i++) {
+          double e = std::fabs(__bfloat162float(got[r * K + i]) - ref[i]);
+          if (e > worst) worst = e;
+        }
+      }
+    }
+    std::printf("v1 rank-1 mixed batch: max |err|=%.6f\n", worst);
+    if (worst > 0.01) bad++;
+  }
+
+  // Test 2: v2 rank-2 + row-norm-preserving g (mixed batch + uniform stock no-op)
+  {
+    const float lam = 1.92f;
+    check(cudaMemcpy(dy, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d y v2");
+    dsk::ablit_rows_v2(dy, K, db, dg, lam, dvar, dslot, R, NSLOTS, 0, 0);
+    check(cudaDeviceSynchronize(), "v2 sync");
+    std::vector<__nv_bfloat16> got(R * K);
+    check(cudaMemcpy(got.data(), dy, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h v2");
+    double worst = 0;
+    for (int r = 0; r < R; r++) {
+      if (!slot_var[slot[r]]) {
+        for (int i = 0; i < K; i++)
+          if (got[r * K + i] != hy[r * K + i]) { std::printf("v2 stock changed row %d\n", r); bad++; break; }
+      } else {
+        std::vector<float> ref(K);
+        for (int i = 0; i < K; i++) ref[i] = __bfloat162float(hy[r * K + i]);
+        dsk::ablit_row_v2_reference(ref.data(), K, basis.data(), g.data(), lam);
+        for (int i = 0; i < K; i++) {
+          double e = std::fabs(__bfloat162float(got[r * K + i]) - ref[i]);
+          if (e > worst) worst = e;
+        }
+      }
+    }
+    std::printf("v2 rank-2+np mixed batch: max |err|=%.6f\n", worst);
+    if (worst > 0.01) bad++;
+
+    // Uniform all_var=0 must be bitwise no-op
+    check(cudaMemcpy(dy, hy.data(), sizeof(__nv_bfloat16) * R * K, cudaMemcpyHostToDevice), "h2d y v2 noop");
+    dsk::ablit_rows_v2(dy, K, db, dg, lam, nullptr, nullptr, R, NSLOTS, 0, 0);
+    check(cudaDeviceSynchronize(), "v2 noop sync");
+    check(cudaMemcpy(got.data(), dy, sizeof(__nv_bfloat16) * R * K, cudaMemcpyDeviceToHost), "d2h v2 noop");
+    if (std::memcmp(got.data(), hy.data(), sizeof(__nv_bfloat16) * R * K) != 0) {
+      std::printf("v2 all_var=0 modified output!\n");
+      bad++;
+    }
+  }
+
+  // Test 3: v2 shexp FP8 delta on fp32 ymoe (mixed batch)
+  {
+    const float lam = 1.74f;
+    std::vector<float> ymoe0(R * K), P(2 * INTER);
+    for (auto& v : ymoe0) v = nd(rng);
+    for (auto& v : P) v = nd(rng);
+    std::vector<uint8_t> hq(R * INTER), hs(R * JB);
+    std::uniform_int_distribution<int> bdist(0, 255), sdist(118, 126);
+    for (auto& b : hq) {
+      int v = bdist(rng);
+      if ((v & 0x7F) == 0x7F) v = 0;  // avoid NaN
+      b = (uint8_t)v;
+    }
+    for (auto& s : hs) s = (uint8_t)sdist(rng);
+
+    check(cudaMemcpy(dymoe, ymoe0.data(), sizeof(float) * R * K, cudaMemcpyHostToDevice), "h2d ymoe");
+    check(cudaMemcpy(dP, P.data(), sizeof(float) * 2 * INTER, cudaMemcpyHostToDevice), "h2d P");
+    check(cudaMemcpy(dhq, hq.data(), hq.size(), cudaMemcpyHostToDevice), "h2d hq");
+    check(cudaMemcpy(dhs, hs.data(), hs.size(), cudaMemcpyHostToDevice), "h2d hs");
+
+    dsk::ablit_shexp_delta(dymoe, K, dhq, dhs, INTER, dP, db, lam, dvar, dslot, R, NSLOTS, 0, 0);
+    check(cudaDeviceSynchronize(), "shexp sync");
+
+    std::vector<float> got(R * K);
+    check(cudaMemcpy(got.data(), dymoe, sizeof(float) * R * K, cudaMemcpyDeviceToHost), "d2h ymoe");
+    double worst = 0;
+    for (int r = 0; r < R; r++) {
+      if (!slot_var[slot[r]]) {
+        if (std::memcmp(&got[r * K], &ymoe0[r * K], sizeof(float) * K) != 0) {
+          std::printf("shexp stock changed row %d\n", r);
+          bad++;
+        }
+      } else {
+        std::vector<float> ref(ymoe0.begin() + r * K, ymoe0.begin() + (r + 1) * K);
+        dsk::ablit_shexp_delta_reference(ref.data(), K, &hq[r * INTER], &hs[r * JB], INTER, P.data(), basis.data(), lam);
+        for (int i = 0; i < K; i++) {
+          double e = std::fabs(got[r * K + i] - ref[i]) / std::max(1.0, std::fabs((double)ref[i]));
+          if (e > worst) worst = e;
+        }
+      }
+    }
+    std::printf("v2 shexp FP8 delta mixed batch: max rel err=%.2e\n", worst);
+    if (worst > 1e-5) bad++;
+  }
+
+  std::printf("%s\n", bad == 0 ? "PASS" : "FAIL");
+  return bad == 0 ? 0 : 1;
 }

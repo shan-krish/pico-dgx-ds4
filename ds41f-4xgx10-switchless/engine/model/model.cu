@@ -331,32 +331,90 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   inj_h = halloc<uint8_t>((size_t)R * (kHcDim * 2 + kHc * 4));
   inj_g = dalloc<uint8_t>((size_t)kRanks * R * (kHcDim * 2 + kHc * 4));
   CUDA_CHECK(cudaStreamSynchronize(st));
-  // Dual-variant serving: r + per-layer lambda. ablit.bin: 'ABLT', u32 version, u32 K, u32 nlam,
-  // u32 lo, u32 hi, float r[K], float lam[nlam].  Nothing is loaded unless Options::ablit is set.
+  // Dual-variant serving: ABLT v1 (shared rank-1 wo_b) or ABLT v2 (per-layer rank-2 wo_b + shexp + np).
   if (opt.ablit) {
     std::string f = std::string(opt.ablit) + "/ablit.bin";
     FILE* fp = fopen(f.c_str(), "rb");
     if (!fp) die("model: cannot open %s (--ablit needs ablit.bin)", f.c_str());
     char magic[4] = {0};
-    uint32_t ver = 0, K = 0, nlam = 0, lo = 0, hi = 0;
-    if (fread(magic, 1, 4, fp) != 4 || fread(&ver, 4, 1, fp) != 1 || fread(&K, 4, 1, fp) != 1 ||
-        fread(&nlam, 4, 1, fp) != 1 || fread(&lo, 4, 1, fp) != 1 || fread(&hi, 4, 1, fp) != 1)
+    uint32_t ver = 0, K = 0;
+    if (fread(magic, 1, 4, fp) != 4 || fread(&ver, 4, 1, fp) != 1 || fread(&K, 4, 1, fp) != 1)
       die("model: %s: short header", f.c_str());
-    if (memcmp(magic, "ABLT", 4) != 0 || ver != 1 || (int)K != kDim || nlam < 1 || (int)hi >= kLayers)
-      die("model: %s: not an ABLT v1 file for kDim=%d (K=%u nlam=%u lo=%u hi=%u)", f.c_str(), kDim, K, nlam, lo, hi);
-    std::vector<float> r(K), lam(nlam);
-    if (fread(r.data(), 4, K, fp) != K || fread(lam.data(), 4, nlam, fp) != nlam)
-      die("model: %s: short body", f.c_str());
-    fclose(fp);
-    d_r = dalloc<float>(K);
-    std::vector<float> lam_full(kLayers, 0.f);
-    for (uint32_t i = 0; i < nlam; i++) lam_full[lo + i] = lam[i];
-    CUDA_CHECK(cudaMemcpy(d_r, r.data(), (size_t)K * 4, cudaMemcpyHostToDevice));
-    std::memcpy(host_lam, lam_full.data(), (size_t)kLayers * 4);
+    if (memcmp(magic, "ABLT", 4) != 0 || (int)K != kDim)
+      die("model: %s: bad magic/K (ver=%u K=%u expected kDim=%d)", f.c_str(), ver, K, kDim);
+    if (ver == 1) {
+      uint32_t nlam = 0, lo = 0, hi = 0;
+      if (fread(&nlam, 4, 1, fp) != 1 || fread(&lo, 4, 1, fp) != 1 || fread(&hi, 4, 1, fp) != 1)
+        die("model: %s: short v1 header", f.c_str());
+      if (nlam < 1 || (int)hi >= kLayers)
+        die("model: %s: bad v1 layer range (nlam=%u lo=%u hi=%u)", f.c_str(), nlam, lo, hi);
+      std::vector<float> r(K), lam(nlam);
+      if (fread(r.data(), 4, K, fp) != K || fread(lam.data(), 4, nlam, fp) != nlam)
+        die("model: %s: short v1 body", f.c_str());
+      fclose(fp);
+      d_r = dalloc<float>(K);
+      std::vector<float> lam_full(kLayers, 0.f);
+      for (uint32_t i = 0; i < nlam; i++) lam_full[lo + i] = lam[i];
+      CUDA_CHECK(cudaMemcpy(d_r, r.data(), (size_t)K * 4, cudaMemcpyHostToDevice));
+      std::copy(lam_full.begin(), lam_full.end(), host_lam);
+      ablit_ver = 1, ablit_lo = (int)lo, ablit_hi = (int)hi;
+      if (rank == 0) fprintf(stderr, "model: abliteration v1 armed, layers %u-%u from %s\n", lo, hi, f.c_str());
+    } else if (ver == 2) {
+      uint32_t nlayers = 0, brank = 0, inter_dim = 0, aflags = 0, reserved = 0;
+      if (fread(&nlayers, 4, 1, fp) != 1 || fread(&brank, 4, 1, fp) != 1 || fread(&inter_dim, 4, 1, fp) != 1 ||
+          fread(&aflags, 4, 1, fp) != 1 || fread(&reserved, 4, 1, fp) != 1)
+        die("model: %s: short v2 header", f.c_str());
+      if ((int)nlayers != kLayers || brank != 2 || (int)inter_dim != kInterPart * kRanks)
+        die("model: %s: bad v2 geometry (nlayers=%u brank=%u inter_dim=%u)", f.c_str(), nlayers, brank, inter_dim);
+      const size_t b_cnt = (size_t)nlayers * brank * K;
+      std::vector<float> basis(b_cnt), s_attn(nlayers), s_shexp(nlayers);
+      if (fread(basis.data(), 4, b_cnt, fp) != b_cnt ||
+          fread(s_attn.data(), 4, nlayers, fp) != nlayers ||
+          fread(s_shexp.data(), 4, nlayers, fp) != nlayers)
+        die("model: %s: short v2 basis/strengths", f.c_str());
+      d_ablit_b = dalloc<float>(b_cnt);
+      CUDA_CHECK(cudaMemcpy(d_ablit_b, basis.data(), b_cnt * 4, cudaMemcpyHostToDevice));
+      std::copy(s_attn.begin(), s_attn.end(), host_s_attn);
+      std::copy(s_shexp.begin(), s_shexp.end(), host_s_shexp);
+      if (aflags & 1u) {
+        std::vector<float> g((size_t)nlayers * K);
+        if (fread(g.data(), 4, g.size(), fp) != g.size()) die("model: %s: short v2 g_attn", f.c_str());
+        d_ablit_g_attn = dalloc<float>(g.size());
+        CUDA_CHECK(cudaMemcpy(d_ablit_g_attn, g.data(), g.size() * 4, cudaMemcpyHostToDevice));
+      }
+      if (aflags & 2u) {
+        std::vector<float> g((size_t)nlayers * K);
+        if (fread(g.data(), 4, g.size(), fp) != g.size()) die("model: %s: short v2 g_shexp", f.c_str());
+        d_ablit_g_shexp = dalloc<float>(g.size());
+        CUDA_CHECK(cudaMemcpy(d_ablit_g_shexp, g.data(), g.size() * 4, cudaMemcpyHostToDevice));
+      }
+      if (aflags & 4u) {
+        std::vector<float> pfull((size_t)nlayers * brank * inter_dim);
+        if (fread(pfull.data(), 4, pfull.size(), fp) != pfull.size()) die("model: %s: short v2 P_shexp", f.c_str());
+        std::vector<float> prank((size_t)nlayers * brank * kInterPart);
+        const size_t col0 = (size_t)rank * kInterPart;
+        for (uint32_t L = 0; L < nlayers; ++L)
+          for (uint32_t k = 0; k < brank; ++k) {
+            const float* src = pfull.data() + ((size_t)L * brank + k) * inter_dim + col0;
+            float* dst = prank.data() + ((size_t)L * brank + k) * kInterPart;
+            std::copy(src, src + kInterPart, dst);
+          }
+        d_ablit_p_shexp = dalloc<float>(prank.size());
+        CUDA_CHECK(cudaMemcpy(d_ablit_p_shexp, prank.data(), prank.size() * 4, cudaMemcpyHostToDevice));
+      }
+      fclose(fp);
+      ablit_ver = 2;
+      int n_attn = 0, n_sh = 0;
+      for (int L = 0; L < kLayers; ++L) n_attn += (host_s_attn[L] != 0.f), n_sh += (host_s_shexp[L] != 0.f);
+      if (rank == 0)
+        fprintf(stderr, "model: abliteration v2 armed (rank-2, flags=0x%x, wo_b=%d layers, shexp=%d layers) from %s\n",
+                aflags, n_attn, n_sh, f.c_str());
+    } else {
+      die("model: %s: unsupported ABLT version %u", f.c_str(), ver);
+    }
     d_slot_var = dalloc<int32_t>(kMaxSlots);
     CUDA_CHECK(cudaMemset(d_slot_var, 0, sizeof(int32_t) * kMaxSlots));
-    ablit_on = true, ablit_lo = (int)lo, ablit_hi = (int)hi;
-    if (rank == 0) fprintf(stderr, "model: abliteration armed, layers %u-%u from %s\n", lo, hi, f.c_str());
+    ablit_on = true;
   }
 }
 
@@ -891,8 +949,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   // Dual-variant serving: rank-1 abliteration of the attention output, on this rank's wo_b partials.
   // Linear, so it commutes with the all-reduce below; rows of a stock session's slot are untouched.
-  if (ablit_on && L >= ablit_lo && L <= ablit_hi)
+  if (ablit_ver == 1 && L >= ablit_lo && L <= ablit_hi) {
     dsk::ablit_rows(part, kDim, d_r, host_lam[L], d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+  } else if (ablit_ver == 2 && host_s_attn[L] != 0.f) {
+    dsk::ablit_rows_v2(part, kDim, d_ablit_b + (size_t)L * 2 * kDim,
+                       d_ablit_g_attn ? d_ablit_g_attn + (size_t)L * kDim : nullptr, host_s_attn[L],
+                       d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+  }
   l2pf(4, L, R);
   join(sa);
   if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce + the separate kernels (same bits)
@@ -1034,8 +1097,24 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       mc.phases = 1 | 4;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
       join(sb);
+      if (ablit_ver == 2 && host_s_shexp[L] != 0.f) {
+        __nv_bfloat16* shout = dsk::moe_prefill_shout(moe_pws, R, kExperts);
+        dsk::ablit_rows_v2(shout, kDim, d_ablit_b + (size_t)L * 2 * kDim,
+                           d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
+                           d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+      }
       mc.phases = 8 | 16;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
+    } else if (ablit_ver == 2 && host_s_shexp[L] != 0.f) {
+      dsk::MoePCfg mpc;
+      mpc.phases = 1 | 2 | 4;
+      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mpc);
+      __nv_bfloat16* shout = dsk::moe_prefill_shout(moe_pws, R, kExperts);
+      dsk::ablit_rows_v2(shout, kDim, d_ablit_b + (size_t)L * 2 * kDim,
+                         d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
+                         d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+      mpc.phases = 8 | 16;
+      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mpc);
     } else {
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st);
     }
@@ -1044,6 +1123,14 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     mc.down = R == 1 ? 2 : 4;
     dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
                     &in_d->rows);
+    if (ablit_ver == 2 && host_s_shexp[L] != 0.f && d_ablit_p_shexp) {
+      const uint8_t *hq_sh = nullptr, *hs_sh = nullptr;
+      dsk::moe_routed_sh_act(moe_ws, R, &hq_sh, &hs_sh);
+      dsk::ablit_shexp_delta(ymoe, kDim, hq_sh, hs_sh, kInterPart,
+                             d_ablit_p_shexp + (size_t)L * 2 * kInterPart,
+                             d_ablit_b + (size_t)L * 2 * kDim, host_s_shexp[L],
+                             d_slot_var, cur_row_slot, R, kMaxSlots, cur_all_var, st);
+    }
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
