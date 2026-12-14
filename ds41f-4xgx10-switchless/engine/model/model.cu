@@ -1615,10 +1615,15 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
   else if (R > kDecodeRows && headg) {
+    static const bool head_gemm = getenv("DSGB10_HEAD_GEMM") && atoi(getenv("DSGB10_HEAD_GEMM")) != 0;
     static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
-    // hfin [rows][kDim] is otherwise only the dumps' final_hidden
-    dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, head_coded, kVocabPart, kDim, logits, chead, st,
-                             headpre && !dumps ? hfin : nullptr);
+    if (head_gemm && head_coded && !dumps && R <= 576) {
+      dsk::gemm_bf16x_head(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, hfin, st);
+    } else {
+      // hfin [rows][kDim] is otherwise only the dumps' final_hidden
+      dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, head_coded, kVocabPart, kDim, logits, chead, st,
+                               headpre && !dumps ? hfin : nullptr);
+    }
   } else
   for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows; r0 < R; r0 += hg) {  // wide64: the head GEMVs in groups of kDecodeRows rows (exact: of 8)
     const int m = std::min(hg, R - r0);

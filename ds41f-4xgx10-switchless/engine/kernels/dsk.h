@@ -154,6 +154,9 @@ void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w,
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                          bool coded, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
                          __nv_bfloat16* pre = nullptr);
+// Single-read tiled BF16X LM-head GEMM for wide steps (M <= 576, 64 vocab cols/CTA, shared sA).
+void gemm_bf16x_head(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                     int N, int K, float* yf, __nv_bfloat16* pre, cudaStream_t st);
 // (pre: a buffer [M][K]; the rows are then normalised once into it by a small kernel instead of in every
 // CTA of the head kernel: the same bits)
 // wo_a: FP8 W [N][K] with [N/32][K/32] scales, widened to bf16 (exact; block scales <= 2^7);
@@ -180,6 +183,9 @@ void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// 2D-tiled MXFP4-weight x BF16-act -> fp32 drafter head GEMM (reads 88 MB w_.head4 once).
+void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
+                     cudaStream_t st);
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);

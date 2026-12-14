@@ -1130,6 +1130,100 @@ void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w,
              (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
 }
 
+// Single-read tiled BF16X LM-head GEMM (64 vocab cols/CTA, 8 warps, wk=1, cooperative sA[2][64][32]).
+template <int MAXG>
+__global__ void __launch_bounds__(256)
+    k_gemm_bf16x_head(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W, int N, int K,
+                      float* __restrict__ yf) {
+  __shared__ __align__(16) __nv_bfloat16 sA[2][64][32];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int n0 = blockIdx.x * 64 + warp * 8;
+  const int P = K / 32;
+  const size_t T = (size_t)(N / 8) * P;
+  const uint8_t* wrow = W + (size_t)(n0 / 8) * P * 256 + 8 * lane;
+  const uint8_t* srow = W + T * 256 + (size_t)(n0 / 8) * P * 128 + 4 * lane;
+  const uint32_t* hrow = reinterpret_cast<const uint32_t*>(W + T * 384) + (size_t)(n0 / 8) * P;
+  const uint64_t rawq = reinterpret_cast<uint64_t>(W + bf16x_raw_off(T) + 16 * lane) - (1ull << 40);
+
+  auto load_w = [&](int p, uint32_t& h_out) -> uint4 {
+    const uint32_t h = __ldg(hrow + p);
+    h_out = h;
+    return ldg_bf16x(h, reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512),
+                     wrow + (size_t)p * 256, srow + (size_t)p * 128);
+  };
+
+  float c[MAXG][4];
+#pragma unroll
+  for (int q = 0; q < MAXG; ++q) c[q][0] = c[q][1] = c[q][2] = c[q][3] = 0.f;
+
+  pdl_launch_dependents();
+  pdl_wait();
+
+  uint32_t h_cur = 0;
+  uint4 b_cur = load_w(0, h_cur);
+  int buf = 0;
+  const int sr = tid >> 2, sc = (tid & 3) * 8;
+
+  for (int p = 0; p < P; ++p) {
+    uint32_t h_nxt = 0;
+    uint4 b_nxt = (p + 1 < P) ? load_w(p + 1, h_nxt) : make_uint4(0, 0, 0, 0);
+    const uint4 wv = ((int)h_cur >= 0) ? bf16x_dec(b_cur.x, b_cur.y, b_cur.z, h_cur) : b_cur;
+    b_cur = b_nxt;
+    h_cur = h_nxt;
+    const int k0 = p * 32;
+#pragma unroll
+    for (int qb = 0; qb < MAXG; qb += 4) {
+      if (qb * 16 >= M) break;
+      const int gr = qb * 16 + sr;
+      *reinterpret_cast<uint4*>(&sA[buf][sr][sc]) =
+          (gr < M) ? __ldg(reinterpret_cast<const uint4*>(x + (size_t)gr * K + k0 + sc)) : make_uint4(0, 0, 0, 0);
+      __syncthreads();
+#pragma unroll
+      for (int dq = 0; dq < 4; ++dq) {
+        const int q = qb + dq;
+        if (q < MAXG && q * 16 < M) {
+          const uint4 a = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][8 * t]);
+          const uint4 a2 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][8 * t]);
+          mma_bf16(c[q], a.x, a2.x, a.y, a2.y, wv.x, wv.y);
+          mma_bf16(c[q], a.z, a2.z, a.w, a2.w, wv.z, wv.w);
+        }
+      }
+      buf ^= 1;
+    }
+  }
+
+#pragma unroll
+  for (int q = 0; q < MAXG; ++q) {
+    const int r0 = q * 16 + g;
+    if (r0 < M) {
+      yf[(size_t)r0 * N + n0 + 2 * t] = c[q][0];
+      yf[(size_t)r0 * N + n0 + 2 * t + 1] = c[q][1];
+    }
+    const int r1 = r0 + 8;
+    if (r1 < M) {
+      yf[(size_t)r1 * N + n0 + 2 * t] = c[q][2];
+      yf[(size_t)r1 * N + n0 + 2 * t + 1] = c[q][3];
+    }
+  }
+}
+
+void gemm_bf16x_head(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                     int N, int K, float* yf, __nv_bfloat16* pre, cudaStream_t st) {
+  if (M < 1 || M > 576 || (N & 63) || (K & 31) || !pre)
+    die("gemm_bf16x_head: unsupported M=%d N=%d K=%d", M, N, K);
+  rmsnorm(x, norm_w, M, K, eps, pre, nullptr, nullptr, st, 0);
+  const int G = (M + 15) / 16;
+  const dim3 grid(N / 64), blk(256);
+  if (G <= 4)       launch_pdl(k_gemm_bf16x_head<4>,  grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else if (G <= 8)  launch_pdl(k_gemm_bf16x_head<8>,  grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else if (G <= 12) launch_pdl(k_gemm_bf16x_head<12>, grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else if (G <= 16) launch_pdl(k_gemm_bf16x_head<16>, grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else if (G <= 20) launch_pdl(k_gemm_bf16x_head<20>, grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else if (G <= 24) launch_pdl(k_gemm_bf16x_head<24>, grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else if (G <= 30) launch_pdl(k_gemm_bf16x_head<30>, grid, blk, 0, st, true, pre, M, W, N, K, yf);
+  else              launch_pdl(k_gemm_bf16x_head<36>, grid, blk, 0, st, true, pre, M, W, N, K, yf);
+}
+
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                          bool coded, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* pre) {
   if (M <= kMaxRows) {

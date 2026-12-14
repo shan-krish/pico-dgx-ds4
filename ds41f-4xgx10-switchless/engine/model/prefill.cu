@@ -762,6 +762,11 @@ void Model::Impl::ffn_p(int L, int M) {
                              g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
       const dsk::Fp8Seg sh2{g.sh_w2, g.sh_s2, p.sh_sub, kDim};
       dsk::gemm_fp8_p(p.shq_dp, p.shs_dp, n, &sh2, 1, kRanks * kInterPart, st);
+      if (ablit_ver == 2 && host_s_shexp[L] != 0.f) {
+        dsk::ablit_rows_v2(p.sh_sub, kDim, d_ablit_b + (size_t)L * 2 * kDim,
+                           d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
+                           nullptr, nullptr, n, kMaxUnits, cur_all_var, st);
+      }
     }
     rs_join(p, st);
   } else {
@@ -774,7 +779,7 @@ void Model::Impl::ffn_p(int L, int M) {
   dsk::MoePCfg mc;
   mc.phases = dp_sh ? (1 | 4) : (1 | 2 | 4);
   dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
-  if (ablit_ver == 2 && host_s_shexp[L] != 0.f) {
+  if (!dp_sh && ablit_ver == 2 && host_s_shexp[L] != 0.f) {
     __nv_bfloat16* shout = dsk::moe_prefill_shout(p.moe_ws, M, kExperts);
     dsk::ablit_rows_v2(shout, kDim, d_ablit_b + (size_t)L * 2 * kDim,
                        d_ablit_g_shexp ? d_ablit_g_shexp + (size_t)L * kDim : nullptr, host_s_shexp[L],
