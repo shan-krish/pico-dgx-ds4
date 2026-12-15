@@ -1016,6 +1016,31 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
   }
   ids_ = b.ids;
   conf_ = b.conf;
+  if (const char* e = getenv("DSGB10_DRAFT_FP4"); e && atoi(e) > 0) {
+    const int dfp4 = atoi(e);
+    auto mk4 = [&](const uint8_t* W8, const uint8_t* S8, int N, int K, const uint8_t*& W4, const uint8_t*& S4) {
+      uint8_t *w4 = nullptr, *s4 = nullptr;
+      CUDA_CHECK(cudaMalloc(&w4, (size_t)N * K / 2));
+      CUDA_CHECK(cudaMalloc(&s4, (size_t)N * K / 32));
+      dsk::quant_fp8_to_mxf4_l3(W8, S8, w4, s4, N, K, nullptr);
+      W4 = w4;
+      S4 = s4;
+    };
+    if (dfp4 & 16) mk4(w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, w_.main_proj_4, w_.main_proj_4s);
+    for (int i = 0; i < kBlocks; ++i) {
+      BlockW& bw = w_.b[i];
+      if (dfp4 & 1) {
+        mk4(bw.moe.sh_w1, bw.moe.sh_s1, 576, kDim, bw.moe.sh_w1_4, bw.moe.sh_s1_4);
+        mk4(bw.moe.sh_w3, bw.moe.sh_s3, 576, kDim, bw.moe.sh_w3_4, bw.moe.sh_s3_4);
+        mk4(bw.moe.sh_w2, bw.moe.sh_s2, kDim, 576, bw.moe.sh_w2_4, bw.moe.sh_s2_4);
+      }
+      if (dfp4 & 2) mk4(bw.wo_b, bw.wo_b_s, kDim, 2048, bw.wo_b_4, bw.wo_b_4s);
+      if (dfp4 & 4) mk4(bw.wo_a, bw.wo_a_s, 2048, 4096, bw.wo_a_4, bw.wo_a_4s);
+      if (dfp4 & 8) mk4(bw.wq_b, bw.wq_b_s, 8192, kQLora, bw.wq_b_4, bw.wq_b_4s);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (rank_ == 0) std::printf("dspark: rank 0: DSGB10_DRAFT_FP4=%d (100%% output-lossless)\n", dfp4);
+  }
   {  // blk7: the block rows into device memory, read back (every rank the same environment)
     int* o;
     int got[2] = {-1, -1};
@@ -1085,7 +1110,11 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   tap(taps.main_hidden, mh, (size_t)kMaxAcc * kMainK * 2, s);
   launch(accept_prep_kernel, dim3(kMainK / 256, kMaxAcc), dim3(256), 0, s, true, mh, count, pos0, row0, b.hq, b.hs,
          start_out ? start_out : b.start);
-  dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.mp_r), c8, s);
+  if (w_.main_proj_4)
+    dsk::gemv_mxf4(b.hq, b.hs, kMaxAcc, w_.main_proj_4, w_.main_proj_4s, kDim / kRanks, kMainK, bf(b.mp_r),
+                   dsk::GemvCfg{1, 1, 8}, s);
+  else
+    dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.mp_r), c8, s);
   const GatherSeg g{b.mp_r, 1280 * 2, b.mp, kDim * 2, 1280 * 2, kMaxAcc};
   comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of main_proj's outputs
   dsk::Fp8Seg seg[kBlocks];
@@ -1138,8 +1167,10 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   const size_t rows_bytes = (size_t)nd * kDim * 2;
   // the pass's prefetch sites (Comm::prefetch; nothing unless DSGB10_L2PF names "d:" budgets)
   auto pf_attn = [&](int site, const BlockW& w) {  // a block's attention weights, in the order it reads them
-    const void* const p[4] = {w.wq_a, w.wkv, w.wq_b, w.wo_a};
-    const size_t n[4] = {(size_t)320 * kDim, (size_t)128 * kDim, (size_t)8192 * kQLora, (size_t)2048 * 4096};
+    const void* const p[4] = {w.wq_a, w.wkv, w.wq_b_4 ? w.wq_b_4 : w.wq_b, w.wo_a_4 ? w.wo_a_4 : w.wo_a};
+    const size_t n[4] = {(size_t)320 * kDim, (size_t)128 * kDim,
+                         w.wq_b_4 ? (size_t)8192 * kQLora / 2 : (size_t)8192 * kQLora,
+                         w.wo_a_4 ? (size_t)2048 * 4096 / 2 : (size_t)2048 * 4096};
     comm_->prefetch(site, p, n, 4, s);
   };
   pf_attn(0, w_.b[0]);
@@ -1163,17 +1194,32 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     a.pos = b.pos, a.table = table_, a.qa = b.qa, a.q_norm = w.q_norm, a.qq = b.qq, a.qs = b.qs;
     a.kv_pre = b.kvp, a.kv_norm = w.kv_norm, a.win = win(i, slot);
     attn::decode_prep(a, nd, true, s);
-    dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.qb), cqb, s);
+    if (w.wq_b_4)
+      dsk::gemv_mxf4(b.qq, b.qs, nd, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.qb), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.qb), cqb, s);
     tap(taps.q_pre[i], b.qb, (size_t)nd * 8192 * 2, s);
     attn::sparse_attn(b.qb, b.pos, {b.lo, b.hi}, nd, table_, win(i, slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.o, kSplits, {b.so, b.sml, kSplits}, s, true);
     tap(taps.attn_o[i], b.o, (size_t)nd * 8192 * 2, s);
-    dsk::gemv_woa(bf(b.o), nd, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.oq, b.os);
-    dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.part), cob, s);
+    if (w.wo_a_4) {
+      uint8_t* o8q = reinterpret_cast<uint8_t*>(b.qb);
+      uint8_t* o8s = o8q + (size_t)nd * 8192;
+      dsk::act_quant(bf(b.o), nd, 8192, o8q, o8s, s);
+      dsk::gemv_mxf4_woa(o8q, o8s, nd, w.wo_a_4, w.wo_a_4s, 2048, 4096, 1024, b.oq, b.os, dsk::GemvCfg{1, 2, 8}, s);
+    } else {
+      dsk::gemv_woa(bf(b.o), nd, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.oq, b.os);
+    }
+    if (w.wo_b_4)
+      dsk::gemv_mxf4(b.oq, b.os, nd, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.part), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.part), cob, s);
     {  // draft-pass prefetch site 1: the router rows and the shared expert, under the all-reduce and the FFN's mHC front
-      const void* const p[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
-      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim,
-                           (size_t)kDim * 576};
+      const bool sh4 = w.moe.sh_w1_4 != nullptr;
+      const void* const p[4] = {w.gate_all, sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3,
+                                sh4 ? w.moe.sh_w2_4 : w.moe.sh_w2};
+      const size_t shn = sh4 ? (size_t)576 * kDim / 2 : (size_t)576 * kDim;
+      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, shn, shn, shn};
       comm_->prefetch(1, p, n, 4, s);
     }
     comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
@@ -1381,11 +1427,25 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     a.pos = b.bpos, a.table = table_, a.qa = b.bqa, a.q_norm = w.q_norm, a.qq = b.bqq, a.qs = b.bqs;
     a.kv_pre = b.bkvp, a.kv_norm = w.kv_norm, a.win = win(i, p.slot);
     attn::decode_prep(a, R, true, s);
-    dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
+    if (w.wq_b_4)
+      dsk::gemv_mxf4(b.bqq, b.bqs, R, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.bqb), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
+    const int dsp_sp = R >= 48 ? 1 : std::max(1, std::min(kSplits, (96 + R - 1) / R));
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
-    dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.boq, b.bos);
-    dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
+                      b.bo, dsp_sp, {b.bso, b.bsml, kSplits}, s, true);
+    if (w.wo_a_4) {
+      uint8_t* o8q = reinterpret_cast<uint8_t*>(b.bqb);
+      uint8_t* o8s = o8q + (size_t)R * 8192;
+      dsk::act_quant(bf(b.bo), R, 8192, o8q, o8s, s);
+      dsk::gemv_mxf4_woa(o8q, o8s, R, w.wo_a_4, w.wo_a_4s, 2048, 4096, 1024, b.boq, b.bos, dsk::GemvCfg{1, 2, 8}, s);
+    } else {
+      dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.boq, b.bos);
+    }
+    if (w.wo_b_4)
+      dsk::gemv_mxf4(b.boq, b.bos, R, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.bpart), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
     comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert

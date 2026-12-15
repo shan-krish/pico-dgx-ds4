@@ -57,6 +57,8 @@ inline constexpr int kCfWords = 2 * kCfIn + kCfHid * kCfIn + kCfHid + kCfD * kCf
 // One block's tensors on this rank (docs/layout.md: names, cuts and tile layouts).
 struct BlockW {
   const uint8_t *wq_a, *wq_a_s, *wkv, *wkv_s, *wq_b, *wq_b_s, *wo_a, *wo_a_s, *wo_b, *wo_b_s;  // e4m3 L1, ue8m0
+  const uint8_t *wq_b_4 = nullptr, *wq_b_4s = nullptr, *wo_a_4 = nullptr, *wo_a_4s = nullptr, *wo_b_4 = nullptr,
+                *wo_b_4s = nullptr;  // Wave 5C: L3 MXFP4 drafter dense weights (DSGB10_DRAFT_FP4)
   const uint16_t *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;                               // [16]: this rank's heads
   const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][5120]: this rank's copy of the stream
@@ -74,6 +76,7 @@ struct BlockW {
 struct Weights {
   BlockW b[kBlocks];
   const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
+  const uint8_t *main_proj_4 = nullptr, *main_proj_4s = nullptr;  // Wave 5C: L3 MXFP4 main_proj (DSGB10_DRAFT_FP4 bit 16)
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
   const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
