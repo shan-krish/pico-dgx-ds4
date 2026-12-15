@@ -32,6 +32,28 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
+// D += A(16x64, e2m1) * B(64x8, e2m1) with ue8m0 block scales (scale_vec::2X).
+__device__ __forceinline__ void mma_mxf4_k64(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+  asm("mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+
+__device__ __forceinline__ uint32_t e2m1x2_pack(float lo, float hi) {
+  uint32_t q;
+  asm("{.reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u32.u8 %0, b;}" : "=r"(q) : "f"(hi), "f"(lo));
+  return q;
+}
+
+__device__ __forceinline__ uint32_t act_scale_byte_fp4(float amax) {
+  float v = fmaxf(amax, 1e-6f) * (1.0f / 6.0f);
+  uint32_t b = __float_as_uint(v);
+  uint32_t e = ((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0);
+  return e < 1u ? 1u : (e > 254u ? 254u : e);
+}
+
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
 // a3 = A[g+8][..]; b0 = B[col g][2t,2t+1], b1 = B[col g][2t+8,2t+9].
 __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -49,6 +71,22 @@ __device__ __forceinline__ uint32_t e2m1x4_expand(uint32_t v16) {
 
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).
 __device__ __forceinline__ float ue8m0_to_f32(uint32_t e) { return __uint_as_float(e << 23); }
+
+__device__ __forceinline__ float e4m3_to_f32(uint32_t b8) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t)(b8 & 0xFFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
+
+__device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
+  uint32_t h2;
+  asm("{ .reg .b8 b, z; mov.b16 {b, z}, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(h2) : "h"((uint16_t)(nib & 0xFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
 
 // The reference's per-32 activation scale: 2^ceil(log2(amax / 448)) with amax clamped at 1e-4,
 // computed from fp32 bits like the tilelang kernel. Returns the ue8m0 byte.
