@@ -151,4 +151,105 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
   }
 }
 
+
+namespace {
+
+// 2D-tiled MXFP4-weight x BF16-act -> fp32 drafter LM-head GEMM (reads 88 MB w_.head4 once).
+template <int MAXG>
+__global__ void __launch_bounds__(256, 2)
+    k_gemm_fp4w_head(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+                     const uint8_t* __restrict__ S, int N, int K, float* __restrict__ yf) {
+  __shared__ __align__(16) __nv_bfloat16 sA[2][64][64];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int n0 = blockIdx.x * 64 + warp * 8;
+  const int m0 = blockIdx.y * (MAXG * 16);
+  const int m_rem = min(MAXG * 16, M - m0);
+  if (m_rem <= 0) return;
+  const int J = K / 128;
+  const uint8_t* wrow = W + (size_t)(n0 / 8) * J * 512 + 16 * lane;
+  const uint8_t* srow = S + (size_t)(n0 / 8) * J * 32 + 4 * g;
+  const int sh = 8 * (t >> 1);
+
+  float c[MAXG][4];
+#pragma unroll
+  for (int q = 0; q < MAXG; ++q) c[q][0] = c[q][1] = c[q][2] = c[q][3] = 0.f;
+
+  uint4 b_cur = ldg_stream128(wrow);
+  uint32_t s_cur = __ldg(reinterpret_cast<const uint32_t*>(srow));
+
+  pdl_launch_dependents();
+  pdl_wait();
+
+  int buf = 0;
+  const int sr0 = tid >> 3, sc = (tid & 7) * 8;
+
+  for (int j = 0; j < J; ++j) {
+    uint4 b_nxt = (j + 1 < J) ? ldg_stream128(wrow + (size_t)(j + 1) * 512) : make_uint4(0, 0, 0, 0);
+    uint32_t s_nxt = (j + 1 < J) ? __ldg(reinterpret_cast<const uint32_t*>(srow + (size_t)(j + 1) * 32)) : 0u;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint32_t wv[8];
+      widen16_fp4(h ? b_cur.z : b_cur.x, h ? b_cur.w : b_cur.y, (s_cur >> (sh + 16 * h)) & 0xFFu, wv);
+      const int k0 = (2 * j + h) * 64;
+#pragma unroll
+      for (int qb = 0; qb < MAXG; qb += 4) {
+        if (qb * 16 >= m_rem) break;
+        const int lr0 = qb * 16 + sr0;
+        const int lr1 = lr0 + 32;
+        *reinterpret_cast<uint4*>(&sA[buf][sr0][sc]) =
+            (lr0 < m_rem) ? __ldg(reinterpret_cast<const uint4*>(x + (size_t)(m0 + lr0) * K + k0 + sc))
+                          : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sA[buf][sr0 + 32][sc]) =
+            (lr1 < m_rem) ? __ldg(reinterpret_cast<const uint4*>(x + (size_t)(m0 + lr1) * K + k0 + sc))
+                          : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+#pragma unroll
+        for (int dq = 0; dq < 4; ++dq) {
+          const int q = qb + dq;
+          if (q < MAXG && q * 16 < m_rem) {
+            const uint4 a0 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][16 * t]);
+            const uint4 a1 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g][16 * t + 8]);
+            const uint4 a2 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][16 * t]);
+            const uint4 a3 = *reinterpret_cast<const uint4*>(&sA[buf][dq * 16 + g + 8][16 * t + 8]);
+            mma_bf16(c[q], a0.x, a2.x, a0.y, a2.y, wv[0], wv[1]);
+            mma_bf16(c[q], a0.z, a2.z, a0.w, a2.w, wv[2], wv[3]);
+            mma_bf16(c[q], a1.x, a3.x, a1.y, a3.y, wv[4], wv[5]);
+            mma_bf16(c[q], a1.z, a3.z, a1.w, a3.w, wv[6], wv[7]);
+          }
+        }
+        buf ^= 1;
+      }
+    }
+    b_cur = b_nxt;
+    s_cur = s_nxt;
+  }
+
+#pragma unroll
+  for (int q = 0; q < MAXG; ++q) {
+    const int r0 = m0 + q * 16 + g;
+    if (r0 < M) {
+      yf[(size_t)r0 * N + n0 + 2 * t] = c[q][0];
+      yf[(size_t)r0 * N + n0 + 2 * t + 1] = c[q][1];
+    }
+    const int r1 = r0 + 8;
+    if (r1 < M) {
+      yf[(size_t)r1 * N + n0 + 2 * t] = c[q][2];
+      yf[(size_t)r1 * N + n0 + 2 * t + 1] = c[q][3];
+    }
+  }
+}
+
+}  // namespace
+
+void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
+                     cudaStream_t st) {
+  if (M < 1 || (N & 63) || (K & 127))
+    die("gemm_fp4w_f32_p: unsupported M=%d N=%d K=%d", M, N, K);
+  const dim3 blk(256);
+  if (M <= 16)       launch_pdl(k_gemm_fp4w_head<1>,  dim3(N / 64, 1), blk, 0, st, true, x, M, W, S, N, K, yf);
+  else if (M <= 64)  launch_pdl(k_gemm_fp4w_head<4>,  dim3(N / 64, 1), blk, 0, st, true, x, M, W, S, N, K, yf);
+  else if (M <= 128) launch_pdl(k_gemm_fp4w_head<8>,  dim3(N / 64, 1), blk, 0, st, true, x, M, W, S, N, K, yf);
+  else               launch_pdl(k_gemm_fp4w_head<12>, dim3(N / 64, (M + 191) / 192), blk, 0, st, true, x, M, W, S, N, K, yf);
+}
+
 }  // namespace dsk

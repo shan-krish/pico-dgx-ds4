@@ -2,6 +2,8 @@
 // reduces this rank's 32320 logits of the row to a RowCand, the consumer half picks the token from the
 // four RowCands in rank order, so every rank picks the same one.
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 
 #include "attn/launch.h"
@@ -28,6 +30,8 @@ struct RowCand {   // one rank's view of one row
   int32_t n;       // candidates
   float v[kCand];  // their logits, descending (ties: ascending id)
   int32_t id[kCand];
+  float dl;        // c1fast: the logit of row b + 1's draft when this rank holds its id (-inf: not here)
+  int32_t pad_[3];
 };
 static_assert(sizeof(RowCand) % 16 == 0, "RowCand");
 constexpr int kHdr = 16;  // rank 0's control word, padded
@@ -107,7 +111,7 @@ constexpr int sample_grid() { return RB < 16 ? RB : 16; }
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint32_t* ctl, SampleOut* outs,
-                                                     int32_t* fb, uint32_t* counter, SpecState* ss) {
+                                                     int32_t* fb, uint32_t* counter, SpecState* ss, float relax, float lpmin) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ int hist[257];
@@ -135,11 +139,13 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const float T = sp.temperature;                                                                           \
   const bool greedy = !(T > 0.f);                                                                           \
   const float invT = greedy ? 1.f : 1.f / T;                                                                \
-  const bool trunc = !greedy && (sp.top_k > 0 || sp.top_p < 1.f);                                           \
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampGumbel - 1)) : 0; /* couple: the bit is not a top-k */ \
+  const bool gum = !greedy && sp.top_k > 0 && (sp.top_k & kSampGumbel) != 0;                                \
+  const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);                                              \
   const int n_top = min(max(sp.n_top, 0), kTopLogprobs);                                                    \
   const bool cand = trunc || n_top > 0;                                                                     \
   const int pos = in->pos[b];                                                                               \
-  (void)n_top, (void)cand, (void)pos, (void)trunc;
+  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k;
   for (int j = 0; j < PER; ++j) {
   const int b = blockIdx.x + j * G;
   ROW_PARAMS
@@ -236,6 +242,12 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     }
     __syncthreads();
     if (t == 0) {
+      float dl = -INFINITY;
+      if (relax > 0.f && greedy && ss && in->spec == kSpecVerify && !in->sbatch && b + 1 < R) {
+        const int d = in->tokens[b + 1];
+        if (d >= vocab0 && d < vocab0 + kVocabPart) dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
+      }
+      mine->dl = dl;
       mine->m = m, mine->mi = mi, mine->z = z;
       mine->gv = gv, mine->gi = gi, mine->gl = greedy ? 0.f : s_gl;
       mine->t = tcut, mine->n = nc;
@@ -244,6 +256,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     mine->m = -INFINITY, mine->mi = INT_MAX, mine->z = 0.f;
     mine->gv = -INFINITY, mine->gi = INT_MAX, mine->gl = 0.f;
     mine->t = -INFINITY, mine->n = 0;
+    mine->dl = -INFINITY;
   }
   if (PER > 1) __syncthreads();  // wide64: the block's shared memory serves the next row
   }
@@ -311,9 +324,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         int exact = 0;
         while (exact < nu && uv[exact] > tx) ++exact;
         int K = nu;
-        if (sp.top_k > 0 && sp.top_k < K) K = sp.top_k;
+        if (top_k > 0 && top_k < K) K = top_k;
         float lz = logZ;
-        if (sp.top_k > 0) {  // renormalised over the top k
+        if (top_k > 0) {  // renormalised over the top k
           float zz = 0.f;
           for (int i = 0; i < K; ++i) zz += expf((uv[i] - uv[0]) * invT);
           lz = uv[0] * invT + logf(zz);
@@ -328,19 +341,42 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           }
         }
         if (keep > exact) fl |= kSampApprox;
-        float tot = 0.f;
-        for (int i = 0; i < keep; ++i) tot += expf(uv[i] * invT - lz);
-        const float target = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos)) * tot;
         int pick = keep - 1;
-        float acc = 0.f;
-        for (int i = 0; i < keep; ++i) {
-          acc += expf(uv[i] * invT - lz);
-          if (acc > target) {
-            pick = i;
-            break;
+        if (gum) {
+          // couple: the Gumbel-max winner among the kept tokens uv[0 .. keep): token i wins with probability
+          // exp(uv[i] / T) / sum over the kept, which is what the walk below draws. The noise is the untruncated
+          // sampler's g(seed, position, id), so a draft row and the row that verifies it see the same noise.
+          const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+          float bg = -INFINITY;
+          int bid = INT_MAX;
+          for (int i = 0; i < keep; ++i) {
+            const float g = uv[i] * invT - logf(-logf(unit(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull))));
+            if (better(g, ui[i], bg, bid)) bg = g, bid = ui[i], pick = i;
+          }
+        } else {
+          float tot = 0.f;
+          for (int i = 0; i < keep; ++i) tot += expf(uv[i] * invT - lz);
+          const float target = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos)) * tot;
+          float acc = 0.f;
+          for (int i = 0; i < keep; ++i) {
+            acc += expf(uv[i] * invT - lz);
+            if (acc > target) {
+              pick = i;
+              break;
+            }
           }
         }
         tok = ui[pick], val = uv[pick], lp = uv[pick] * invT - logZ;
+      }
+      // c1fast (DSGB10_RELAX, lossy, greedy one-session verify steps only): row b + 1's draft becomes row b's
+      // token when its logit is within relax of the max, so the verdict accepts it
+      if (relax > 0.f && greedy && tok == Mi) {
+        float D = -INFINITY;
+        for (int r = 0; r < kRanks; ++r) D = fmaxf(D, all_[r].dl);
+        if (D > -INFINITY && M - D <= relax && D - logZ >= lpmin) {
+          const int d = in->tokens[b + 1];
+          if (d != tok) tok = d, val = D, lp = D * invT - logZ;
+        }
       }
       o.row[b] = SampleRow{tok, lp, val, fl};
       fb[b] = tok;
@@ -412,16 +448,29 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
 
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows) {
+  // c1fast: DSGB10_RELAX=G (logit gap) and/or DSGB10_RELAX_P=P (the draft's probability floor); either on turns the
+  // relaxed accept on, both must hold when both are set
+  static const float lpmin = [] {
+    const char* e = getenv("DSGB10_RELAX_P");
+    return e && atof(e) > 0. ? (float)log(atof(e)) : -INFINITY;
+  }();
+  static const float relax = [] {
+    const char* e = getenv("DSGB10_RELAX");
+    float v = e ? (float)atof(e) : 0.f;
+    if (!(v > 0.f) && lpmin > -INFINITY) v = INFINITY;
+    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g: greedy one-session drafts accepted near the max (lossy)\n", v, lpmin);
+    return v;
+  }();
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
-                 counter, ss);
+                 counter, ss, relax, lpmin);
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
-                 fb, counter, ss);
+                 fb, counter, ss, relax, lpmin);
   else if (max_rows == kMaxRows)
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
-                 outs, fb, counter, ss);
+                 outs, fb, counter, ss, relax, lpmin);
   else
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }

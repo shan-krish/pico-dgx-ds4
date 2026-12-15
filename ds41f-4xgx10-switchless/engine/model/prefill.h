@@ -40,11 +40,33 @@ struct PLayer {
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
   uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
   uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // DP=4 encoder attention (DSGB10_PF_DP=1, layers 0..19): replicated 64-head weights
+  uint8_t *wqb = nullptr, *sqb = nullptr;         // wq_b [32768][1280] (L1), scales
+  uint8_t *woa = nullptr, *soa = nullptr;         // wo_a [8192][4096] (L1), scales
+  uint8_t *wob_all = nullptr, *sob_all = nullptr; // wo_b [5120][8192] (L1, K-interleaved), scales
+  float* sink = nullptr;                          // [64]
+  // DP=4 encoder shared expert (DSGB10_PF_SH=1, layers 0..19): overlapped with FFN all-gather
+  uint8_t *sh_w1 = nullptr, *sh_s1 = nullptr, *sh_w3 = nullptr, *sh_s3 = nullptr;
+  uint8_t *sh_w2 = nullptr, *sh_s2 = nullptr;     // [5120][2304] (L1, K-interleaved), scales
 };
 
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
+  bool dp_attn = false;      // DSGB10_PF_DP=1: row-sharded 64-head attention on encoder layers 0..19
+  bool dp_attn32 = false;    // DSGB10_PF_ATTN32=1: 32-head fused DP sparse attention kernel
+  bool dp_sh = false;        // DSGB10_PF_SH=1: replicated shared expert overlapped under FFN all-gather
+  int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10): L2-resident atomic strip combine + RS
+  bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)
+  bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
+  bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
+  enum ProfStage {
+    kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,
+    kPrRouter, kPrAgFfn, kPrMoeUp, kPrMoeDownRs, kPrFfnBnd, kPrCount
+  };
+  double prof_ms[kPrCount]{};
+  cudaEvent_t ev_pr[kPrCount + 1]{};
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
+  int a_cur = 0;              // vision: the chunk's (or the replay's) first position
   // this rank's rows (row 0 = the chunk's row r0)
   bf16 *x, *mid, *y, *yraw, *sub;
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
@@ -65,8 +87,11 @@ struct Prefill {
   uint32_t* iqsc;
   float* iqw;
   void* moe_ws;
+  uint8_t* ymoe_strip[2]{};   // ping-pong L2-resident strip buffers [M4][kDim/moe_at] (fp32 or bf16)
+  uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
+  bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
-  cudaEvent_t ev_grp[kColGroups], ev_cs;
+  cudaEvent_t ev_grp[16]{}, ev_rs_done[2]{}, ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
   bool vis = false;  // the pass holds image positions (vmask_d / vsrc_d are its rows')
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
